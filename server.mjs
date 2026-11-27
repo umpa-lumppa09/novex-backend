@@ -1,0 +1,730 @@
+import {makePaidNodes,nodePlan} from './paid-nodes.mjs';
+import {makeTelegram} from './telegram.mjs';
+import {isIP} from 'node:net';
+import { createServer } from 'node:http';
+import { createHash, createHmac, timingSafeEqual, randomBytes, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { HDNodeWallet, HDNodeVoidWallet, Wallet, JsonRpcProvider, Interface, parseUnits, formatUnits, zeroPadValue, getAddress, verifyMessage } from 'ethers';
+import QRCode from 'qrcode';
+import { makeSweeper } from './sweep.mjs';
+import {makeAccountAssets,createUsdPrices} from './account-assets.mjs';
+import {makeEmailAccounts,authCookie,sessionSeconds} from './email-accounts.mjs';
+import {makeWithdrawals, WithdrawalError} from './withdrawals.mjs';
+import { makeGasFunder } from './gas-funding.mjs';
+import {contractDeposits} from './contract-deposits.mjs';
+import { makeGasReturn } from './gas-return.mjs';
+import { directDeposits } from './direct.mjs';
+import { sharedInvoices } from './shared-invoices.mjs';
+
+const token = '0x55d398326f99059ff775485246999027b3197955';
+const treasury = process.env.SWEEP_RECIPIENT ? getAddress(process.env.SWEEP_RECIPIENT.toLowerCase()) : null;
+const transfer = new Interface(['event Transfer(address indexed from,address indexed to,uint256 value)']);
+const transferTopic = transfer.getEvent('Transfer').topicHash;
+const idPattern = /^[a-f0-9-]{36}$/i;
+const period = 30 * 60 * 1000;
+const accountCookie = '__Host-novex-account';
+function accountId(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+function browserAccount(request, name = accountCookie) {
+  const value = request.headers.cookie?.split(';').map(part => part.trim())
+    .find(part => part.startsWith(name + '='))?.slice(name.length + 1);
+  return /^[a-f0-9]{64}$/.test(value || '') ? value : null;
+}
+
+export function unitsFromAmount(amount) {
+  if (typeof amount !== 'string' || !/^\d{1,12}(?:\.\d{1,18})?$/.test(amount)) throw new Error('Некорректная сумма.');
+  const units = parseUnits(amount, 18);
+  if (units <= 0n) throw new Error('Введите сумму больше нуля.');
+  return units;
+}
+
+export function openLedger(path) {
+  const db = new DatabaseSync(path);
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS invoices (
+      address_index INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT NOT NULL UNIQUE, request_id TEXT NOT NULL UNIQUE, units TEXT NOT NULL,
+      address TEXT UNIQUE, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+      next_block INTEGER NOT NULL, received TEXT NOT NULL DEFAULT '0',
+      late TEXT NOT NULL DEFAULT '0', updated_at INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS invoice_accounts (
+      invoice_id TEXT PRIMARY KEY REFERENCES invoices(id), account_id TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS invoice_accounts_owner ON invoice_accounts(account_id);
+    CREATE TABLE IF NOT EXISTS balance_credits (
+      invoice_id TEXT PRIMARY KEY REFERENCES invoices(id), units TEXT NOT NULL,
+      sweep_hash TEXT NOT NULL UNIQUE, credited_at INTEGER NOT NULL
+    );
+  `);
+  return db;
+}
+
+export function makeInvoices(db, branch, provider, contracts) {
+  const lookup = db.prepare('SELECT * FROM invoices WHERE id = ?');
+  const byRequest = db.prepare('SELECT * FROM invoices WHERE request_id = ?');
+  if (branch) {
+    db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)').run('address-branch', branch.extendedKey);
+    if (db.prepare('SELECT value FROM settings WHERE name = ?').get('address-branch').value !== branch.extendedKey) {
+      throw new Error('The address derivation branch does not match the ledger.');
+    }
+  }
+
+  async function create(amount, requestId, owner = null) {
+    const units = unitsFromAmount(amount).toString();
+    const initialBlock = await provider.getBlockNumber();
+    const now = Date.now();
+    const existing = byRequest.get(requestId);
+    const id = existing?.id ?? randomUUID();
+    const quote = !existing && contracts ? await contracts.reserve(id) : null;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      let row = byRequest.get(requestId);
+      if (row && owner && !owns(row.id, owner)) throw new Error('Счёт недоступен.');
+      if (row && row.units !== units) throw new Error('Сумма счёта уже зафиксирована.');
+      if (!row) {
+        const result = db.prepare('INSERT INTO invoices (id,request_id,units,created_at,expires_at,next_block) VALUES (?,?,?,?,?,?)')
+          .run(id, requestId, units, now, now + period, initialBlock);
+        const address = quote?.address ?? branch.deriveChild(Number(result.lastInsertRowid)).address;
+        if (quote) contracts.store(id,quote);
+        db.prepare('UPDATE invoices SET address = ? WHERE id = ?').run(address, id);
+        if (owner) db.prepare('INSERT INTO invoice_accounts VALUES (?,?)').run(id, owner);
+        row = lookup.get(id);
+      }
+      db.exec('COMMIT');
+      return row;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async function refresh(row) {
+    if ((!contracts && BigInt(row.received) >= BigInt(row.units)) || Date.now() - row.updated_at < 12000) return row;
+    const finalized = await provider.getBlock('finalized');
+    if (!finalized) throw new Error('RPC did not return a finalized block.');
+    const end = Math.min(finalized.number, row.next_block + 999);
+    if (end < row.next_block) return row;
+    const events = await provider.getLogs({
+      address: token, topics:[transferTopic, null, zeroPadValue(row.address, 32)],
+      fromBlock:row.next_block, toBlock:end
+    });
+    let received = BigInt(row.received);
+    let late = BigInt(row.late);
+    const blocks = new Map();
+    for (const event of events) {
+      if (!blocks.has(event.blockNumber)) blocks.set(event.blockNumber, provider.getBlock(event.blockNumber));
+      const block = await blocks.get(event.blockNumber);
+      if (!block) throw new Error('RPC did not return the payment block.');
+      const amount = transfer.parseLog(event).args.value;
+      if (block.timestamp * 1000 > row.expires_at) late += amount;
+      received += amount;
+    }
+    const collected = contracts ? await contracts.scanCollections(row,row.next_block,end) : [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = db.prepare('UPDATE invoices SET next_block=?,received=?,late=?,updated_at=? WHERE id=? AND next_block=?')
+        .run(end + 1, received.toString(), late.toString(), Date.now(), row.id, row.next_block);
+      if (result.changes && contracts) contracts.saveCollections(row.id,collected);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return lookup.get(row.id);
+  }
+
+  function owns(id, owner) {
+    return Boolean(db.prepare('SELECT 1 FROM invoice_accounts WHERE invoice_id=? AND account_id=?').get(id,owner));
+  }
+
+  function balance(owner) {
+    const rows = db.prepare(`SELECT balance_credits.units FROM balance_credits
+      JOIN invoice_accounts USING(invoice_id) WHERE account_id=?`).all(owner);
+    if (contracts) rows.push(...db.prepare(`SELECT contract_collections.units FROM contract_collections
+      JOIN invoice_accounts USING(invoice_id) WHERE account_id=? AND status='confirmed'`).all(owner));
+    return rows.reduce((sum,row) => sum + BigInt(row.units),0n);
+  }
+
+  function history(owner) {
+    const rows = db.prepare(`SELECT units,sweep_hash AS hash,credited_at FROM balance_credits
+      JOIN invoice_accounts USING(invoice_id) WHERE account_id=? ORDER BY credited_at DESC LIMIT 20`).all(owner);
+    if (contracts) rows.push(...db.prepare(`SELECT units,hash,credited_at FROM contract_collections
+      JOIN invoice_accounts USING(invoice_id) WHERE account_id=? AND status='confirmed'
+      ORDER BY credited_at DESC LIMIT 20`).all(owner));
+    return rows.map(row => ({amount:formatUnits(row.units,18),hash:row.hash,
+      creditedAt:new Date(row.credited_at).toISOString()}));
+  }
+
+  function present(row) {
+    const seconds = Math.max(0, Math.ceil((row.expires_at - Date.now()) / 1000));
+    const paid = contracts ? BigInt(row.received) > 0n : BigInt(row.received) >= BigInt(row.units);
+    const credit = (contracts && db.prepare(`SELECT units,hash AS sweep_hash FROM contract_collections
+      WHERE invoice_id=? AND status='confirmed' ORDER BY rowid DESC LIMIT 1`).get(row.id))
+      || db.prepare('SELECT units,sweep_hash FROM balance_credits WHERE invoice_id=?').get(row.id);
+    const status = credit ? 'credited' : paid ? 'confirming' : seconds === 0 ? 'expired' : BigInt(row.received) > 0n ? 'partial' : 'pending';
+    return {
+      id:row.id, address:row.address, amount:formatUnits(row.units,18), hash:credit?.sweep_hash ?? null,
+      received:formatUnits(row.received,18), late:formatUnits(row.late,18),
+      expiresAt:new Date(row.expires_at).toISOString(), status,
+      credit:credit ? { amount:formatUnits(credit.units,18), transaction:credit.sweep_hash } : null
+    };
+  }
+
+  return { create, lookup, refresh, present, owns, balance, history };
+}
+
+async function readBody(request,limit=1024) {
+  let text = '';
+  for await (const chunk of request) {
+    text += chunk;
+    if (text.length > limit) throw new Error('Invalid request body');
+  }
+  return JSON.parse(text);
+}
+
+const vkApp = process.env.VK_ID_APP_ID;
+const vkRedirect = process.env.VK_ID_REDIRECT_URL;
+const vkOrigin = vkRedirect ? new URL(vkRedirect).origin : null;
+const vkCookie = '__Host-novex-vk';
+const vkEndpoint = 'https://id.vk.com';
+async function vkRequest(path,params,body) {
+  const url = new URL(path,vkEndpoint);
+  url.search = new URLSearchParams(params);
+  const response = await fetch(url,{method:'POST',body:new URLSearchParams(body),signal:AbortSignal.timeout(10000)});
+  const data = await response.json();
+  if (!response.ok || data.error) throw new Error('VK ID rejected authorization');
+  return data;
+}
+
+async function start() {
+  const enabled = process.env.PAYMENTS_ENABLED === 'true' && process.env.NOVEX_DB_MAINTENANCE !== 'true';
+  const origin = process.env.CHECKOUT_ORIGIN;
+  let invoices;
+  let direct;
+  let shared;
+  let loadDepositDates;
+  let contracts;
+  let withdrawals;
+  let assets;
+  let paidNodes;
+  let emailAccounts;
+  let telegram;
+  let db;
+  const usdPrices = createUsdPrices();
+  const pilot = process.env.CONTRACT_PILOT;
+  const contractMode = process.env.PAYMENT_MODE === 'contracts';
+  if (enabled) {
+    if (!origin || !treasury) throw new Error('Configure CHECKOUT_ORIGIN and SWEEP_RECIPIENT before enabling payments.');
+    if (!process.env.PAYMENTS_DB || !process.env.BNB_RPC_URL) throw new Error('Configure durable storage and a BNB RPC endpoint.');
+    const provider = new JsonRpcProvider(process.env.BNB_RPC_URL,undefined,{batchMaxCount:1});
+    if ((await provider.getNetwork()).chainId !== 56n) throw new Error('The payment RPC must be BNB Smart Chain.');
+    if (!await provider.getBlock('finalized')) throw new Error('The RPC must provide finalized BNB blocks.');
+    db = openLedger(process.env.PAYMENTS_DB);
+    withdrawals = makeWithdrawals(db);
+    assets = makeAccountAssets(db);
+    paidNodes = makePaidNodes(db);
+    emailAccounts = makeEmailAccounts(db);
+    db.exec(`CREATE TABLE IF NOT EXISTS vk_auth_attempts (
+      state TEXT PRIMARY KEY, verifier TEXT NOT NULL, destination TEXT NOT NULL, expires INTEGER NOT NULL
+    )`);
+    direct = directDeposits(db,provider,token,treasury.toLowerCase(),origin);
+    shared = sharedInvoices(db,provider,token,treasury.toLowerCase());
+    db.exec('CREATE TABLE IF NOT EXISTS deposit_block_dates (hash TEXT PRIMARY KEY, timestamp INTEGER NOT NULL)');
+    const readDate = db.prepare('SELECT timestamp FROM deposit_block_dates WHERE hash=?');
+    const saveDate = db.prepare('INSERT OR IGNORE INTO deposit_block_dates VALUES (?,?)');
+    const pendingDates = new Map();
+    loadDepositDates = deposits => deposits.map(deposit => {
+      if (deposit.creditedAt || !deposit.hash) return deposit;
+      const cached = readDate.get(deposit.hash);
+      if (cached) return {...deposit, creditedAt:new Date(cached.timestamp).toISOString()};
+      if (!pendingDates.has(deposit.hash) && pendingDates.size < 8) {
+        const pending = provider.getTransactionReceipt(deposit.hash).then(async receipt => {
+          if (!receipt) return;
+          const block = await provider.getBlock(receipt.blockNumber);
+          if (block?.hash === receipt.blockHash && Number.isFinite(block.timestamp)) {
+            saveDate.run(deposit.hash,block.timestamp * 1000);
+          }
+        }).catch(() => {}).finally(() => pendingDates.delete(deposit.hash));
+        pendingDates.set(deposit.hash,pending);
+      }
+      return deposit;
+    });
+
+    let checking = false;
+    setInterval(async () => {
+      if (checking) return;
+      checking = true;
+      try { await Promise.allSettled([direct.poll(),shared.scan().catch(() => console.error('Invoice scan unavailable'))]); }
+      catch { console.error('Direct payment check unavailable'); }
+      finally { checking = false; }
+    },15000).unref();
+  }
+  if (enabled && (contractMode || pilot)) {
+    try {
+      const provider = new JsonRpcProvider(process.env.BNB_RPC_URL,undefined,{batchMaxCount:1});
+      db = openLedger(process.env.PAYMENTS_DB);
+      const key = process.env.CONTRACT_RELAY_PRIVATE_KEY?.trim();
+      if (!/^(0x)?[0-9a-f]{64}$/i.test(key ?? '')) {
+        throw new Error('The commission wallet requires a hexadecimal private key.');
+      }
+      const relay = new Wallet(key);
+      if (relay.address.toLowerCase() !== getAddress(process.env.CONTRACT_RELAY_ADDRESS.toLowerCase()).toLowerCase()) {
+        throw new Error('Contract relay key does not match the configured commission wallet.');
+      }
+      contracts = await contractDeposits({
+        db,provider,relay,token,factoryAddress:process.env.DEPOSIT_FACTORY,admin:process.env.DEPOSIT_ADMIN
+      });
+      invoices = makeInvoices(db,null,provider,contracts);
+      const batch = db.prepare(`SELECT invoices.* FROM invoices JOIN contract_invoices
+        ON contract_invoices.invoice_id=invoices.id WHERE address_index>? ORDER BY address_index LIMIT 25`);
+      let cursor = 0;
+      let checking = false;
+      setInterval(async () => {
+        if (checking) return;
+        checking = true;
+        try {
+          const rows = batch.all(cursor);
+          cursor = rows.length < 25 ? 0 : rows.at(-1).address_index;
+          for (const row of rows) {
+            try { await invoices.refresh(row); }
+            catch { console.error('Contract invoice check unavailable',row.id); }
+          }
+          await contracts.processCollection();
+        } catch {
+          console.error('Contract collection unavailable.');
+        } finally {
+          checking = false;
+        }
+      },10000).unref();
+    } catch (error) {
+      if (contractMode) throw error;
+      console.error('Contract pilot unavailable. Check the relay key format and factory settings.');
+    }
+  }
+  if (enabled && process.env.PAYMENT_MODE === 'dedicated') {
+    const branch = HDNodeWallet.fromExtendedKey(process.env.DEPOSIT_XPUB || '');
+    if (!(branch instanceof HDNodeVoidWallet)) throw new Error('Use a dedicated extended public key (xpub).');
+    const provider = new JsonRpcProvider(process.env.BNB_RPC_URL);
+    if ((await provider.getNetwork()).chainId !== 56n) throw new Error('The payment RPC must be BNB Smart Chain.');
+    db = openLedger(process.env.PAYMENTS_DB);
+    invoices = makeInvoices(db, branch, provider);
+
+    const signerUrl = new URL(process.env.SWEEP_SIGNER_URL || 'http://invalid');
+    const privateRailwaySigner = signerUrl.protocol === 'http:' && signerUrl.hostname === 'novex-signer.railway.internal';
+    if ((!privateRailwaySigner && signerUrl.protocol !== 'https:') || !process.env.SWEEP_SIGNER_TOKEN) {
+      throw new Error('Configure the isolated signer and the treasury before enabling payment addresses.');
+    }
+    async function requestSignature(url, transaction) {
+      const response = await fetch(url, {
+        method:'POST', signal:AbortSignal.timeout(15000),
+        headers:{'Content-Type':'application/json', Authorization:'Bearer ' + process.env.SWEEP_SIGNER_TOKEN},
+        body:JSON.stringify(transaction)
+      });
+      if (!response.ok) throw new Error('Signing service rejected the transaction.');
+      return (await response.json()).raw;
+    }
+    const gasWalletAddress = getAddress(process.env.GAS_WALLET_ADDRESS || '');
+    if (gasWalletAddress.toLowerCase() === treasury.toLowerCase()) {
+      throw new Error('Use a separate BNB funding address.');
+    }
+    const gasFunding = makeGasFunder({
+      db, provider, wallet:{
+        address:gasWalletAddress,
+        signTransaction:tx => requestSignature(new URL('/sign-gas',signerUrl),tx)
+      }
+    });
+    const sweep = makeSweeper({
+      db, provider, token, recipient:treasury, gasFunding,
+      sign:transaction => requestSignature(signerUrl,transaction)
+    });
+    const returnGas = makeGasReturn({
+      db, provider, treasury,
+      sign:transaction => requestSignature(new URL('/sign-gas-return',signerUrl),transaction)
+    });
+    let checking = false;
+    let cursor = 0;
+    const pending = db.prepare('SELECT * FROM invoices WHERE address_index>? ORDER BY address_index LIMIT 25');
+    setInterval(async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const batch = pending.all(cursor);
+        cursor = batch.length < 25 ? 0 : batch.at(-1).address_index;
+        for (const row of batch) {
+          try { await invoices.refresh(row); }
+          catch { console.error('Payment check unavailable for invoice',row.id); }
+        }
+        await sweep();
+        await returnGas();
+      } catch {
+        console.error('Dedicated payment check unavailable');
+      } finally {
+        checking = false;
+      }
+    },15000).unref();
+  }
+
+  function pilotMessage(owner, window) {
+    const challenge = createHmac('sha256',pilot).update(owner + ':' + window).digest('hex');
+    return 'NOVEX: открыть тестовый счёт на 1 USDT BEP-20\n' + origin +
+      '\nЭта подпись не переводит средства.\nКод: ' + challenge;
+  }
+
+  if (db) telegram = makeTelegram(db,{
+    withdrawals,paidNodes,assets,token:process.env.TELEGRAM_BOT_TOKEN,
+    chats:[process.env.TELEGRAM_CHAT_1_ID,process.env.TELEGRAM_CHAT_2_ID,process.env.TELEGRAM_CHAT_3_ID]
+  });
+
+  const operatorSecret = process.env.WITHDRAWAL_OPERATOR_SECRET || pilot;
+  const operatorAddress = process.env.DEPOSIT_ADMIN;
+  const grossAmount = owner => direct.balance(owner) + shared.balance(owner) +
+    (invoices?.balance(owner) ?? 0n) + assets.quantity(owner,'USDT') + assets.bonus(owner) + paidNodes.balance(owner) + telegram.credits(owner);
+  const available = (owner,asset) => asset === 'USDT' ? grossAmount(owner) - withdrawals.spent(owner) : assets.quantity(owner,asset);
+  const hashOperator = value => createHmac('sha256',operatorSecret).update(value).digest('hex');
+  function operatorMessage(owner, period) {
+    return 'NOVEX: доступ к ручной обработке заявок\n' + origin +
+      '\nПодпись не отправляет деньги.\nКод: ' + hashOperator('challenge:' + owner + ':' + period);
+  }
+  function verifyOperator(request,owner) {
+    const cookie = request.headers.cookie?.match(/(?:^|;\s*)__Host-novex-operator=(\d+)\.([a-f0-9]{64})(?:;|$)/);
+    if (!cookie || Number(cookie[1]) <= Date.now()) return false;
+    return timingSafeEqual(Buffer.from(cookie[2],'hex'),Buffer.from(hashOperator('session:' + owner + ':' + cookie[1]),'hex'));
+  }
+
+  createServer(async (request, response) => {
+    const path = new URL(request.url, 'http://localhost').pathname;
+    const send = (status, data) => {
+      response.writeHead(status, { 'Content-Type':'application/json', 'Cache-Control':'no-store',
+        ...(origin ? {'Access-Control-Allow-Origin':origin} : {}), 'Access-Control-Allow-Credentials':'true', 'Access-Control-Allow-Methods':'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers':'Content-Type' });
+      response.end(data === undefined ? '' : JSON.stringify(data));
+    };
+    if (request.method === 'OPTIONS') return send(204);
+    if (request.method === 'GET' && path === '/health') return send(200,{enabled});
+    if (request.method === 'GET' && path === '/deposit-config' && contracts) {
+      try { return send(200,await contracts.config()); }
+      catch { return send(503,{error:'Настройки приёма временно недоступны.'}); }
+    }
+    if (!invoices && !direct) return send(503,{error:'Приём по счетам пока недоступен.'});
+    try {
+      const cookie = browserAccount(request);
+      const guestOwner = cookie ? accountId(cookie) : null;
+      const session = browserAccount(request,authCookie);
+      const authenticatedOwner = emailAccounts.ownerFor(session,null);
+      const owner = authenticatedOwner || emailAccounts.ownerFor(null,guestOwner);
+      if (request.method === 'POST' && request.headers.origin !== origin && !(process.env.VK_ID_REDIRECT_URL && request.headers.origin === vkOrigin)) return send(403,{error:'Запрос отклонён.'});
+      const forwarded = String(request.headers['x-vercel-forwarded-for'] ?? request.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim();
+      const clientIp = isIP(forwarded) ? forwarded : null;
+      const deviceCookie = '__Host-novex-browser';
+      let device = browserAccount(request,deviceCookie);
+      const track = path==='/balance' || (request.method==='POST' &&
+        ['/basic/activate','/basic/claim','/nodes/activate','/nodes/deploy','/withdrawals','/support/messages','/presence','/auth/register','/auth/login'].includes(path));
+      if (track && !device) {
+        device = randomBytes(32).toString('hex');
+        response.appendHeader('Set-Cookie',deviceCookie+'='+device+'; Max-Age=2592000; Path=/; Secure; HttpOnly; SameSite=Lax');
+      }
+      const observeRisk = account => {
+        if (account) telegram.observeRisk(account,{device,ip:clientIp,
+          browser:String(request.headers['user-agent'] ?? '').slice(0,256),
+          language:String(request.headers['accept-language'] ?? '').slice(0,100),
+          platform:String(request.headers['sec-ch-ua-platform'] ?? '').slice(0,40),
+          mobile:String(request.headers['sec-ch-ua-mobile'] ?? '').slice(0,4)});
+      };
+      if (track && request.method==='POST' && !path.startsWith('/auth/')) observeRisk(owner);
+      if (path === '/auth/vk/start' && request.method === 'POST') {
+        if (!vkApp || !vkOrigin) return send(503,{error:'Вход через VK ID пока недоступен.'});
+        if (request.headers.origin !== vkOrigin) {
+          return send(409,{error:'Вход через VK ID станет доступен после подключения домена '+new URL(vkRedirect).hostname+'.'});
+        }
+        const input = await readBody(request);
+        const next = input?.next;
+        const destination = next==='basic' ? '/screens/22.html' : ['deposit','withdraw'].includes(next)
+          ? '/screens/16.html?'+new URLSearchParams({action:next,...(input.returnToProfile===true ? {return:'profile'} : {})})
+          : '/screens/35.html';
+        const state = randomBytes(32).toString('hex');
+        const verifier = randomBytes(48).toString('base64url');
+        const challenge = createHash('sha256').update(verifier).digest('base64url');
+        const now = Date.now();
+        db.prepare('DELETE FROM vk_auth_attempts WHERE expires<=? OR state=?').run(now,browserAccount(request,vkCookie));
+        db.prepare('INSERT INTO vk_auth_attempts VALUES (?,?,?,?)').run(state,verifier,destination,now+600000);
+        response.appendHeader('Set-Cookie',vkCookie+'='+state+'; Max-Age=600; Path=/; Secure; HttpOnly; SameSite=Lax');
+        const url = new URL('/authorize',vkEndpoint);
+        url.search = new URLSearchParams({response_type:'code',client_id:vkApp,redirect_uri:vkRedirect,
+          code_challenge:challenge,code_challenge_method:'S256',state,scope:''});
+        return send(200,{url:url.href});
+      }
+      if (path === '/auth/vk/callback' && request.method === 'GET') {
+        if (!vkApp || !vkOrigin) return send(503,{error:'Вход через VK ID пока недоступен.'});
+        const finish = destination => {
+          response.writeHead(303,{Location:new URL(destination,vkOrigin).href,'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
+          response.end();
+        };
+        const params = new URL(request.url,'http://localhost').searchParams;
+        const state = browserAccount(request,vkCookie);
+        const failure = '/screens/34.html?vk=error';
+        if (!state || params.get('state')!==state) return finish(failure);
+        response.appendHeader('Set-Cookie',vkCookie+'=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax');
+        const attempt = db.prepare('DELETE FROM vk_auth_attempts WHERE state=? RETURNING *').get(state);
+        const code = params.get('code'), deviceId = params.get('device_id');
+        if (!attempt || attempt.expires<=Date.now() || !code || !deviceId) return finish(failure);
+        try {
+          const token = await vkRequest('/oauth2/auth',{
+            client_id:vkApp,grant_type:'authorization_code',redirect_uri:vkRedirect,code_verifier:attempt.verifier,
+            state,device_id:deviceId
+          },{code});
+          if (token.state!==state || !token.access_token) return finish(failure);
+          const {user} = await vkRequest('/oauth2/user_info',{client_id:vkApp},{access_token:token.access_token});
+          const id = String(user?.user_id ?? '');
+          if (!/^\d{1,20}$/.test(id) || String(token.user_id)!==id) return finish(failure);
+          const nickname = String(user.first_name ?? '').replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,24) || 'Пользователь VK';
+          const result = emailAccounts.signInVk({id,nickname},guestOwner,session);
+          observeRisk(result.owner);
+          response.appendHeader('Set-Cookie',authCookie+'='+result.token+'; Max-Age='+sessionSeconds+'; Path=/; Secure; HttpOnly; SameSite=Lax');
+          return finish(attempt.destination);
+        } catch { return finish(failure); }
+      }
+      if (request.method === 'POST' && path.startsWith('/auth/')) {
+        const setLogin = (token,age) => response.appendHeader('Set-Cookie',
+          authCookie + '=' + token + '; Max-Age=' + age + '; Path=/; Secure; HttpOnly; SameSite=Lax');
+        if (path === '/auth/logout') {
+          emailAccounts.logout(session);
+          setLogin('',0);
+          return send(200,{ok:true});
+        }
+        if (path === '/auth/register' || path === '/auth/login') {
+          const client = String(request.headers['x-forwarded-for'] || request.socket.remoteAddress || '').split(',').at(-1).trim();
+          const result = await emailAccounts.signIn(await readBody(request),{
+            register:path === '/auth/register',guestOwner,session,client
+          });
+          if (result.error) return send(result.status,{error:result.error});
+          observeRisk(emailAccounts.ownerFor(result.token,null));
+          setLogin(result.token,sessionSeconds);
+          return send(200,{ok:true});
+        }
+      }
+      if (request.method === 'GET' && path === '/balance') {
+        if (!owner) {
+          const session = randomBytes(32).toString('hex');
+          response.appendHeader('Set-Cookie',accountCookie + '=' + session + '; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax');
+        }
+        const balances = Object.fromEntries(['USDT','ETH','SOL'].map(asset => [asset,owner ? formatUnits(available(owner,asset),18) : '0.0']));
+        const amount = balances.USDT;
+        const deposits = owner && shared
+          ? loadDepositDates([...shared.history(owner), ...direct.history(owner), ...(invoices?.history(owner) ?? [])])
+            .sort((a,b) => (b.creditedAt ?? '').localeCompare(a.creditedAt ?? '')).slice(0,20)
+          : [];
+        return send(200,{ amount, token:'USDT', profileId:authenticatedOwner ? accountId('profile:' + authenticatedOwner) : null, profileNickname:authenticatedOwner ? telegram.nickname(owner) || emailAccounts.defaultNickname(owner) : null, profileNicknameSaved:Boolean(authenticatedOwner && telegram.nickname(owner)), deposits:deposits.map(deposit => ({...deposit,token:'USDT'})), withdrawals:owner ? withdrawals.history(owner) : [], balances, swaps:owner ? assets.history(owner) : [], paidNodes:owner ? paidNodes.list(owner) : [], basic:assets.node(owner) });
+      }
+      if (path === '/nodes/check-balance' && request.method === 'GET') {
+        const query = new URL(request.url,'http://localhost').searchParams;
+        const plan = nodePlan(query.get('node'),query.get('configuration') ?? 'Базовая');
+        if (!plan) return send(400,{error:'Проверьте параметры запуска.'});
+        const {cost} = plan;
+        const balance = owner ? available(owner,'USDT') : 0n;
+        const missing = cost - balance;
+        const cent = 10n**16n;
+        const shortfall = missing > 0n ? (missing + cent - 1n) / cent : 0n;
+        return send(200,{affordable:missing <= 0n,cost:formatUnits(cost,18),balance:formatUnits(balance,18),shortfall:formatUnits(shortfall,2)});
+      }
+      if (['/nodes/request','/nodes/activate','/nodes/deploy','/nodes/claim'].includes(path) && request.method === 'POST') {
+        if (!authenticatedOwner) return send(401,{error:'Войдите в аккаунт NOVEX.'});
+        const input = await readBody(request);
+        try {
+          if (path === '/nodes/claim') return send(200,paidNodes.claim(owner,input.id));
+          if (path === '/nodes/activate') return send(200,paidNodes.activate(owner,input.id,available));
+          const plan = nodePlan(input.node,input.configuration);
+          if (!plan) return send(400,{error:'Проверьте параметры запуска.'});
+          return send(200,paidNodes.request(owner,plan,available,path === '/nodes/deploy'));
+        } catch (error) { return send(409,{error:error.message,code:error.code}); }
+      }
+      if (path === '/exchange/prices' && request.method === 'GET') {
+        try { return send(200,await usdPrices()); }
+        catch { return send(503,{error:'Курс обмена временно недоступен.'}); }
+      }
+      if (path === '/exchange' && request.method === 'POST') {
+        if (!owner) return send(401,{error:'Обновите страницу обмена.'});
+        const input = await readBody(request);
+        let prices;
+        try { prices = await usdPrices(); }
+        catch { return send(503,{error:'Курс обмена временно недоступен.'}); }
+        try { return send(201,assets.swap(owner,input,prices,available)); }
+        catch (error) { return send(409,{error:error.message}); }
+      }
+      if (path.startsWith('/basic/') && owner) {
+        const endpoint = path.slice('/basic/'.length);
+        try {
+          if (endpoint === 'activate' && request.method === 'POST') {
+            return send(200,assets.activate(owner,'session:' + owner,false,clientIp));
+          }
+          if (endpoint === 'preview' && request.method === 'POST') {
+            const {code} = await readBody(request);
+            const expected = process.env.BASIC_PREVIEW_SHA256;
+            if (typeof code !== 'string' || !/^[a-f0-9]{48}$/.test(code) || !/^[a-f0-9]{64}$/.test(expected ?? '') ||
+                !timingSafeEqual(Buffer.from(accountId(code),'hex'),Buffer.from(expected,'hex'))) {
+              return send(403,{error:'Ссылка для проверки недействительна.'});
+            }
+            return send(200,assets.preview(owner));
+          }
+          if (endpoint === 'claim' && request.method === 'POST') {
+            return send(200,assets.claim(owner,Boolean(authenticatedOwner)));
+          }
+        } catch (error) {
+          return send(error.code === 'BASIC_LOGIN_REQUIRED' ? 401 : 409,{error:error.message});
+        }
+      }
+      if (path === '/withdrawals/quote' && request.method === 'GET') {
+        try {
+          const {rate,updatedAt} = await withdrawals.quote();
+          return send(200,{rate,updatedAt,source:'CoinGecko USDT/RUB'});
+        } catch { return send(503,{error:'Курс USDT/RUB временно недоступен.'}); }
+      }
+      if (path === '/presence' && request.method === 'POST') {
+        if (!owner) return send(401,{error:'Сессия пока недоступна.'});
+        telegram.reportVisit(owner);
+        return send(200,{ok:true});
+      }
+      if (path === '/profile/nickname' && request.method === 'POST') {
+        if (!authenticatedOwner) return send(401,{error:'Войдите в аккаунт NOVEX.'});
+        try {
+          const {nickname,onlyIfMissing} = await readBody(request);
+          return send(200,{nickname:telegram.setNickname(owner,nickname,onlyIfMissing===true)});
+        } catch (error) { return send(400,{error:error.message}); }
+      }
+      if (path.startsWith('/support/') && owner) {
+        if (path === '/support/messages' && request.method === 'GET') return send(200,telegram.supportRows(owner));
+        if (path === '/support/messages' && request.method === 'POST') {
+          try { return send(201,telegram.support(owner,await readBody(request,5600000),clientIp)); }
+          catch (error) { return send(400,{error:error.message}); }
+        }
+        const attachment = /^\/support\/media\/([^/]+)$/.exec(path);
+        if (attachment && request.method === 'GET') {
+          const media = telegram.supportMedia(owner,decodeURIComponent(attachment[1]));
+          if (!media?.media) return send(404,{error:'Вложение не найдено.'});
+          response.setHeader('Content-Type',media.mime);
+          response.setHeader('Cache-Control','private, no-store');
+          response.setHeader('X-Content-Type-Options','nosniff');
+          if (!media.mime.startsWith('image/')) response.setHeader('Content-Disposition','attachment');
+          response.end(media.media);
+          return;
+        }
+      }
+      if (path === '/withdrawals' && request.method === 'POST') {
+        if (!authenticatedOwner) return send(401,{error:'Войдите в аккаунт, чтобы вывести средства.'});
+        return send(201,await withdrawals.create(owner,await readBody(request),grossAmount,clientIp));
+      }
+      if (path.startsWith('/withdrawal-operator/')) {
+        if (!owner || !operatorSecret || !operatorAddress) return send(403,{error:'Доступ закрыт.'});
+        const period = Math.floor(Date.now()/300000);
+        if (path === '/withdrawal-operator/session') {
+          if (request.method === 'GET') return send(200,{admin:operatorAddress,message:operatorMessage(owner,period)});
+          if (request.method === 'POST') {
+            const {signature} = await readBody(request);
+            const valid = typeof signature === 'string' && [period,period - 1].some(window => {
+              try { return verifyMessage(operatorMessage(owner,window),signature).toLowerCase() === operatorAddress.toLowerCase(); }
+              catch { return false; }
+            });
+            if (!valid) return send(403,{error:'Подпишите запрос кошельком администратора.'});
+            const expires = Date.now()+900000;
+            response.setHeader('Set-Cookie','__Host-novex-operator=' + expires + '.' + hashOperator('session:' + owner + ':' + expires) +
+              '; Max-Age=900; Path=/; Secure; HttpOnly; SameSite=Strict');
+            return send(200,{ok:true});
+          }
+        }
+        if (!verifyOperator(request,owner)) return send(403,{error:'Подключите кошелёк администратора.'});
+        if (path === '/withdrawal-operator/node-deployments') {
+          if (request.method === 'GET') return send(200,{requests:paidNodes.pending()});
+          if (request.method === 'POST') {
+            const {id,reference} = await readBody(request);
+            try { return send(200,paidNodes.confirm(id,reference,available)); }
+            catch (error) { return send(409,{error:error.message}); }
+          }
+        }
+        if (path === '/withdrawal-operator/requests' && request.method === 'GET') return send(200,{requests:withdrawals.pending()});
+        if (path === '/withdrawal-operator/requests' && request.method === 'POST') {
+          const {id,status,reference} = await readBody(request);
+          return send(200,withdrawals.resolve(id,status,reference));
+        }
+      }
+      if (path === '/contract-pilot' && pilot && contracts && owner) {
+        const window = Math.floor(Date.now() / 300000);
+        if (request.method === 'GET') return send(200,{message:pilotMessage(owner,window)});
+        if (request.method === 'POST') {
+          const {signature} = await readBody(request);
+          if (typeof signature !== 'string' || ![window,window - 1].some(period => {
+            try {
+              return verifyMessage(pilotMessage(owner,period),signature).toLowerCase() === process.env.DEPOSIT_ADMIN.toLowerCase();
+            } catch { return false; }
+          })) return send(403,{error:'Подпишите запрос кошельком администратора.'});
+          const row = await invoices.create('1',pilot,owner);
+          return send(201,{id:row.id});
+        }
+      }
+      if (direct) {
+        if (!owner) return send(401,{error:'Обновите страницу пополнения.'});
+        if (request.method === 'POST' && path === '/invoices') {
+          if (!authenticatedOwner) return send(401,{error:'Войдите в аккаунт, чтобы пополнить баланс.'});
+          const body = await readBody(request);
+          if (typeof body.requestId !== 'string' || !idPattern.test(body.requestId)) return send(400,{error:'Некорректный номер запроса.'});
+          let units;
+          try { units = unitsFromAmount(body.amount); }
+          catch { return send(400,{error:'Проверьте сумму.'}); }
+          if (contractMode || process.env.PAYMENT_MODE === 'dedicated') {
+            if (!invoices) return send(503,{error:'Тестовый счёт недоступен.'});
+            const requestId = body.requestId;
+            const invoice = invoices.present(await invoices.create(body.amount,requestId,owner));
+            invoice.qr = await QRCode.toDataURL(invoice.address,{margin:3,errorCorrectionLevel:'M'});
+            return send(201,invoice);
+          }
+          try {
+            return send(201,await shared.present(await shared.create(owner,body.requestId,units),true));
+          } catch (error) {
+            if (error.code === 'INVOICE_WHOLE_AMOUNT') return send(400,{error:error.message,code:error.code});
+            if (error.code === 'INVOICE_QUOTES_EXHAUSTED') return send(409,{error:error.message,code:error.code});
+            throw error;
+          }
+        }
+        const invoiceId = path.match(/^\/invoices\/([a-f0-9-]{36})$/i)?.[1];
+        if (request.method === 'GET' && invoiceId) {
+          const invoice = shared.lookup.get(invoiceId,owner);
+          if (invoice) return send(200,await shared.present(invoice,new URL(request.url,'http://localhost').searchParams.has('qr')));
+          if (!invoices) return send(404,{error:'Счёт не найден.'});
+        }
+        const match = path.match(/^\/direct\/([a-f0-9-]{36})(?:\/(authorize|submit))?$/i);
+        if (match) {
+          const row = direct.lookup.get(match[1],owner);
+          if (!row) return send(404,{error:'Пополнение не найдено.'});
+          if (request.method === 'GET' && !match[2]) {
+            return send(200,{status:row.status, hash:row.hash, amount:formatUnits(row.units,18)});
+          }
+          if (request.method === 'POST' && match[2]) {
+            const body = await readBody(request);
+            if (match[2] === 'authorize') direct.authorize(row,body.signature);
+            else direct.submit(row,body.hash);
+            return send(200,{ok:true});
+          }
+          return send(405,{error:'Метод недоступен.'});
+        }
+      }
+      const id = path.match(/^\/invoices\/([a-f0-9-]{36})$/i)?.[1];
+      if (request.method === 'GET' && id) {
+        const row = invoices.lookup.get(id);
+        if (!row || !owner || !invoices.owns(id,owner)) return send(404,{error:'Счёт не найден.'});
+        const invoice = invoices.present(await invoices.refresh(row));
+        if (new URL(request.url,'http://localhost').searchParams.has('qr')) {
+          invoice.qr = await QRCode.toDataURL(invoice.address,{margin:3,errorCorrectionLevel:'M'});
+        }
+        return send(200,invoice);
+      }
+      send(404,{error:'Страница не найдена.'});
+    } catch (error) {
+      if (error instanceof WithdrawalError) return send(error.status,{error:error.message});
+      send(503,{error:'Проверка платежа временно недоступна. Повторите позже.'});
+    }
+  }).listen(Number(process.env.PORT || '8080'),'0.0.0.0');
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await start();
