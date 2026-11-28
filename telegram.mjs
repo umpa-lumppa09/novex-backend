@@ -1,7 +1,11 @@
+import {isIP} from 'node:net';
 import {createHmac,randomBytes,randomUUID} from 'node:crypto';
 import {formatUnits,parseUnits} from 'ethers';
 
 const button = (text, callback_data) => ({text,callback_data});
+const geolocationKeys = ip => ip
+  ? [[{text:'🌍 Проверить геолокацию IP',url:'https://ipinfo.io/'+encodeURIComponent(ip)}]]
+  : undefined;
 const commands = {
   deposits:'💰 Депозиты пользователя', nodes:'🖥 Ноды пользователя', withdrawals:'💸 Выводы пользователя',
   credit:'➕ Начислить депозит', pause:'⏸ Управление нодами'
@@ -22,6 +26,9 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
       ref TEXT NOT NULL, units TEXT, sent INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS telegram_pending ON telegram_events(sent,retry_at);
+    CREATE TABLE IF NOT EXISTS telegram_event_ip (
+      event_id TEXT PRIMARY KEY, ip TEXT NOT NULL, expires INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS novex_visits (
       owner TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, last_seen INTEGER NOT NULL, room INTEGER NOT NULL
     );
@@ -87,6 +94,14 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
   const openVisit = db.prepare('SELECT * FROM novex_visits WHERE owner=?');
   const expiredVisits = db.prepare('SELECT * FROM novex_visits WHERE last_seen<=? ORDER BY last_seen LIMIT 100');
   const visitEvent = db.prepare('INSERT OR IGNORE INTO telegram_events(id,room,kind,owner,ref) VALUES (?,?,?,?,?)');
+  const saveEventIp = db.prepare('INSERT OR IGNORE INTO telegram_event_ip VALUES (?,?,?)');
+  const saveAccountIp = db.prepare(`INSERT OR IGNORE INTO telegram_event_ip
+    SELECT id, ?, ? FROM telegram_events WHERE owner=? AND kind='account' AND sent=0`);
+  const readEventIp = db.prepare('SELECT ip FROM telegram_event_ip WHERE event_id=? AND expires>?');
+  const deleteEventIp = db.prepare('DELETE FROM telegram_event_ip WHERE event_id=?');
+  const expireEventIps = db.prepare('DELETE FROM telegram_event_ip WHERE expires<=?');
+  const eventIpLifetime = 24 * 60 * 60 * 1000;
+  const requestIps = new Map();
   const removeVisit = db.prepare('DELETE FROM novex_visits WHERE id=?');
   function stopVisit(visit) {
     visitEvent.run('leave:'+visit.id,visit.room,'leave',visit.owner,String(visit.last_seen+inactivity));
@@ -109,7 +124,10 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
       const id = randomUUID();
       const room = depositRoom.get(owner) ? 2 : 1;
       db.prepare('INSERT INTO novex_visits VALUES (?,?,?,?)').run(owner,id,now,room);
-      visitEvent.run('visit:'+id,room,'visit',owner,String(now));
+      const eventId = 'visit:'+id;
+      visitEvent.run(eventId,room,'visit',owner,String(now));
+      const ip = requestIps.get(owner);
+      if (ip) saveEventIp.run(eventId,ip,now+eventIpLifetime);
     });
   }
   function closeExpiredVisits(now=Date.now()) {
@@ -133,6 +151,15 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
     for (const [kind,signal] of signals) {
       if (signal) observe.run(owner,kind,createHmac('sha256',riskKey).update(kind+':'+signal).digest('hex'),now);
     }
+  }
+  function observeRequest(owner,context) {
+    observeRisk(owner,context);
+    if (!configured || !context.ip || !isIP(context.ip)) return;
+    const {ip} = context;
+    // The presence handler records its visit synchronously after observing the request.
+    requestIps.set(owner,ip);
+    queueMicrotask(() => requestIps.delete(owner));
+    saveAccountIp.run(ip,Date.now()+eventIpLifetime,owner);
   }
   const backfillIps = db.prepare(`SELECT owner,ip,created AS observed FROM support_context
     JOIN support_messages USING(id)
@@ -285,6 +312,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
   };
   async function deliver(event) {
     const chat = chats[event.room-1];
+    const eventIp = readEventIp.get(event.id,Date.now())?.ip;
     if (event.kind==='account') {
       const warning = risk(event.owner);
       const message = [
@@ -293,7 +321,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
         '<b>🪪 ID гостя / аккаунта</b>\n<code>'+escapeHtml(event.owner)+'</code>',
         warning && '<b>⚠️ Проверка аккаунта</b>\n'+escapeHtml(warning)
       ].filter(Boolean).join('\n\n');
-      return sendReport(chat,message);
+      return sendReport(chat,message,geolocationKeys(eventIp));
     }
     if (event.kind==='basic') {
       const {activatedAt} = assets.node(event.owner);
@@ -305,15 +333,15 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
         userLabel(event.owner) + (account ? '\n🪪 ID NOVEX: <code>'+escapeHtml(event.owner)+'</code>' : ''),
         warning && '<b>⚠️ Проверка аккаунта</b>\n'+escapeHtml(warning)
       ].filter(Boolean).join('\n\n');
-      const keys = ip ? [[{text:'🌍 Проверить геолокацию IP',url:'https://ipinfo.io/'+encodeURIComponent(ip)}]] : undefined;
-      return sendReport(chat,message,keys);
+      return sendReport(chat,message,geolocationKeys(ip));
     }
     if (event.kind==='visit' || event.kind==='leave') {
       const title = event.kind==='visit' ? '🟢 Зашёл на сайт NOVEX' : '⚪ Покинул сайт NOVEX';
       const note = event.kind==='leave' ? '\n⏱ 90 секунд без активности' : '';
       return sendReport(chat,'<b>'+title+'</b>\n🕒 '+dateLabel(Number(event.ref))+note+
         '\n\n'+userLabel(event.owner)+'\n🪪 ID NOVEX: <code>'+escapeHtml(event.owner)+'</code>'+
-        (risk(event.owner) ? '\n\n⚠️ '+escapeHtml(risk(event.owner)) : ''));
+        (risk(event.owner) ? '\n\n⚠️ '+escapeHtml(risk(event.owner)) : ''),
+        event.kind==='visit' ? geolocationKeys(eventIp) : undefined);
     }
     const row = event.kind==='withdrawal' ? withdraw(event.ref) : null;
     if (row) return send(chat,withdrawText(row),withdrawalKeys(row));
@@ -378,8 +406,16 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
   }
   const eventBatch = db.prepare("SELECT * FROM telegram_events WHERE sent=0 AND kind<>'basic-review' AND retry_at<=? ORDER BY rowid LIMIT 10");
   async function drain() {
-    for (const event of eventBatch.all(Date.now())) {
-      try { await deliver(event); db.prepare('UPDATE telegram_events SET sent=1 WHERE id=?').run(event.id); }
+    const now = Date.now();
+    expireEventIps.run(now);
+    for (const event of eventBatch.all(now)) {
+      try {
+        await deliver(event);
+        visitTransaction(() => {
+          db.prepare('UPDATE telegram_events SET sent=1 WHERE id=?').run(event.id);
+          deleteEventIp.run(event.id);
+        });
+      }
       catch { db.prepare('UPDATE telegram_events SET retry_at=? WHERE id=?').run(Date.now()+60000,event.id); }
     }
   }
@@ -576,5 +612,5 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
       .catch(()=>console.error('Telegram menu setup unavailable'));
     void poll();
   }
-  return {reportVisit,observeRisk,credits,nickname,setNickname,support,supportRows:owner=>supportRows.all(owner),supportMedia};
+  return {reportVisit,observeRisk:observeRequest,credits,nickname,setNickname,support,supportRows:owner=>supportRows.all(owner),supportMedia};
 }
