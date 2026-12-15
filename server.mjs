@@ -385,6 +385,12 @@ async function start() {
   const grossAmount = owner => direct.balance(owner) + shared.balance(owner) +
     (invoices?.balance(owner) ?? 0n) + assets.quantity(owner,'USDT') + assets.bonus(owner) + paidNodes.balance(owner) + telegram.credits(owner);
   const available = (owner,asset) => asset === 'USDT' ? grossAmount(owner) - withdrawals.spent(owner) : assets.quantity(owner,asset);
+  if (enabled && db) {
+    startRewardEmails(db, owner => {
+      const units = available(owner,'USDT');
+      return formatUnits(units > 0n ? units : 0n,18);
+    });
+  }
   const hashOperator = value => createHmac('sha256',operatorSecret).update(value).digest('hex');
   function operatorMessage(owner, period) {
     return 'NOVEX: доступ к ручной обработке заявок\n' + origin +
@@ -727,4 +733,160 @@ async function start() {
     }
   }).listen(Number(process.env.PORT || '8080'),'0.0.0.0');
 }
+
+// Reward completion email delivery
+
+const minute = 60_000;
+const retryWindow = 23 * 60 * minute;
+const subject = 'Ваша нода завершила фарминг — NOVEX';
+const banner = 'https://novex.us.com/assets/novex-reward-banner.png';
+const nodesPage = 'https://novex.us.com/screens/23.html';
+const escapeHtml = value => String(value).replace(/[&<>"']/g, char =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
+
+function startRewardEmails(db, availableUsdt) {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.REWARD_EMAIL_FROM?.trim();
+  const replyTo = process.env.REWARD_EMAIL_REPLY_TO?.trim();
+  if (!apiKey || !from) return;
+
+  const template = `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ваша нода завершила фарминг — NOVEX</title>
+  <style>
+    @media only screen and (max-width: 520px) {
+      .reward-amount, .reward-action { display:block !important; }
+      .reward-action { text-align:center !important; padding-top:0 !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;background:#eef0f3;font-family:Arial,sans-serif;color:#131a22">
+  <div style="display:none;max-height:0;overflow:hidden;mso-hide:all">Фарминг завершён. Откройте «Мои ноды» на novex.us.com, чтобы забрать награду.</div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#eef0f3">
+    <tr><td align="center" style="padding:24px 12px">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="max-width:600px;border-radius:20px">
+        <tr><td style="padding:12px">
+          <img src="${banner}" width="576" alt="NOVEX — Фарминг завершён" style="display:block;width:100%;max-width:576px;height:auto;border:0;border-radius:14px">
+        </td></tr>
+        <tr><td style="padding:16px 24px 26px;font-size:16px;line-height:1.6">
+          <p style="margin:0 0 20px">Ваша нода <strong>{{NODE_NAME}}</strong> завершила фарминг. Награду можно забрать в личном кабинете NOVEX.</p>
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#eef7f4" style="border-radius:10px">
+            <tr><td class="reward-amount" valign="middle" style="padding:14px 16px">
+              <p style="margin:0;color:#315653;font-size:14px">Доступно к выводу</p>
+              <p style="margin:2px 0 0;color:#10232a;font-size:24px;font-weight:bold">{{WITHDRAWABLE_USDT}} USDT</p>
+            </td><td class="reward-action" align="right" valign="middle" style="padding:14px 16px">
+              <a href="https://novex.us.com/screens/23.html" style="display:inline-block;background:#10232a;border:1px solid #10232a;border-radius:10px;padding:12px 16px;color:#ffffff;font-weight:bold;text-decoration:none;white-space:nowrap">Забрать награду</a>
+            </td></tr>
+          </table>
+          <p style="margin:20px 0 0;color:#465363;font-size:14px">Вы также можете открыть <a href="https://novex.us.com" style="color:#175158">novex.us.com</a> и перейти в раздел «Мои ноды».</p>
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>
+`;
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS reward_email_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reward_emails (
+      id TEXT PRIMARY KEY, payload TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending'
+    );
+    CREATE INDEX IF NOT EXISTS reward_emails_pending ON reward_emails(status,next_at);
+  `);
+  db.prepare('INSERT OR IGNORE INTO reward_email_settings VALUES (1,?)').run(Date.now());
+  const {started_at: startedAt} = db.prepare('SELECT started_at FROM reward_email_settings WHERE id=1').get();
+
+  const completed = db.prepare(`
+    WITH nodes AS (
+      SELECT 'basic' AS kind, b.owner AS node_id, b.owner, 'AI Нода · Basic' AS name,
+        b.deadline AS finished_at FROM basic_nodes b
+        WHERE b.paused_at IS NULL AND b.claimed_at IS NULL
+      UNION ALL
+      SELECT 'paid', p.id, p.owner, p.name, p.started_at + p.hours * 3600000
+        FROM paid_nodes p WHERE p.started_at IS NOT NULL AND p.paused_at IS NULL AND p.paid_hours < p.hours
+    )
+    SELECT n.*, e.email FROM nodes n JOIN email_accounts e ON e.owner=n.owner
+    WHERE n.finished_at >= ? AND n.finished_at <= ?
+      AND NOT EXISTS (SELECT 1 FROM reward_emails q
+        WHERE q.id=n.kind || ':' || n.node_id || ':' || n.finished_at)
+    ORDER BY n.finished_at LIMIT 50
+  `);
+  const enqueue = db.prepare('INSERT OR IGNORE INTO reward_emails(id,payload,next_at,expires_at) VALUES (?,?,?,?)');
+  const pending = db.prepare("SELECT * FROM reward_emails WHERE status='pending' AND next_at<=? ORDER BY next_at LIMIT 10");
+  const finish = db.prepare('UPDATE reward_emails SET status=?, payload=NULL WHERE id=?');
+  const retry = db.prepare('UPDATE reward_emails SET attempts=attempts+1,next_at=? WHERE id=?');
+  const expire = db.prepare("UPDATE reward_emails SET status='expired',payload=NULL WHERE status='pending' AND expires_at<=?");
+
+  let busy = false;
+  async function tick() {
+    if (busy) return;
+    busy = true;
+    try {
+      const now = Date.now();
+      expire.run(now);
+      for (const node of completed.all(startedAt, now)) {
+        const id = [node.kind, node.node_id, node.finished_at].join(':');
+        const amount = availableUsdt(node.owner);
+        const html = template.replace(/{{(NODE_NAME|WITHDRAWABLE_USDT)}}/g, (_, field) =>
+          escapeHtml(field === 'NODE_NAME' ? node.name : amount));
+        const text = `Ваша нода «${node.name}» завершила фарминг. Доступно к выводу на момент подготовки письма: ${amount} USDT. Забрать награду: ${nodesPage}`;
+        const message = {from,to:[node.email],subject,html,text};
+        if (replyTo) message.reply_to = replyTo;
+        enqueue.run(id, JSON.stringify(message), now, now + retryWindow);
+      }
+      for (const job of pending.all(now)) {
+        if (Date.now() >= job.expires_at) {
+          finish.run('expired',job.id);
+          continue;
+        }
+        let response;
+        try {
+          response = await fetch('https://api.resend.com/emails',{
+            method:'POST',
+            headers:{
+              Authorization:'Bearer ' + apiKey,
+              'Content-Type':'application/json',
+              'Idempotency-Key':'novex-reward/' + createHash('sha256').update(job.id).digest('hex')
+            },
+            body:job.payload,
+            signal:AbortSignal.timeout(10_000)
+          });
+        } catch {
+          console.error('Reward email: HTTPS request failed');
+        }
+        if (response?.ok) {
+          finish.run('accepted',job.id);
+        } else {
+          const status = response?.status;
+          if (status) console.error('Reward email: Resend HTTP %d',status);
+          if ([400,422].includes(status)) {
+            finish.run('rejected',job.id);
+          } else {
+            const delay = Math.min(60,2 ** Math.min(job.attempts,6)) * minute;
+            retry.run(Date.now() + delay,job.id);
+          }
+        }
+        await response?.body?.cancel().catch(() => {});
+        await new Promise(resolve => setTimeout(resolve,600));
+      }
+    } catch (error) {
+      console.error('Reward email worker failed:',error.code ?? error.name);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const timer = setInterval(tick,minute).unref();
+  void tick();
+  return () => clearInterval(timer);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await start();
