@@ -376,7 +376,7 @@ async function start(campaignMode) {
   }
 
   if (db) telegram = makeTelegram(db,{
-    withdrawals,paidNodes,assets,token:campaignMode ? undefined : process.env.TELEGRAM_BOT_TOKEN,
+    withdrawals,paidNodes,assets,availableUsdt:owner=>available(owner,'USDT'),token:campaignMode ? undefined : process.env.TELEGRAM_BOT_TOKEN,
     chats:[process.env.TELEGRAM_CHAT_1_ID,process.env.TELEGRAM_CHAT_2_ID,process.env.TELEGRAM_CHAT_3_ID]
   });
 

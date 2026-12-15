@@ -1,12 +1,9 @@
-import {isIP} from 'node:net';
 import {createHmac,randomBytes,randomUUID} from 'node:crypto';
 import {formatUnits,parseUnits} from 'ethers';
 
 const button = (text, callback_data) => ({text,callback_data});
-const geolocationKeys = ip => ip
-  ? [[{text:'🌍 Проверить геолокацию IP',url:'https://ipinfo.io/'+encodeURIComponent(ip)}]]
-  : undefined;
 const commands = {
+  users:'👤 Пользователи',
   deposits:'💰 Депозиты пользователя', nodes:'🖥 Ноды пользователя', withdrawals:'💸 Выводы пользователя',
   credit:'➕ Начислить депозит', pause:'⏸ Управление нодами'
 };
@@ -19,16 +16,13 @@ const escapeHtml = value => String(value).replaceAll('&','&amp;').replaceAll('<'
 const dateLabel = time => dateFormat.format(time);
 
 
-export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
+export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,token,chats}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS telegram_events (
       id TEXT PRIMARY KEY, room INTEGER NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL,
       ref TEXT NOT NULL, units TEXT, sent INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS telegram_pending ON telegram_events(sent,retry_at);
-    CREATE TABLE IF NOT EXISTS telegram_event_ip (
-      event_id TEXT PRIMARY KEY, ip TEXT NOT NULL, expires INTEGER NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS novex_visits (
       owner TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, last_seen INTEGER NOT NULL, room INTEGER NOT NULL
     );
@@ -94,14 +88,6 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
   const openVisit = db.prepare('SELECT * FROM novex_visits WHERE owner=?');
   const expiredVisits = db.prepare('SELECT * FROM novex_visits WHERE last_seen<=? ORDER BY last_seen LIMIT 100');
   const visitEvent = db.prepare('INSERT OR IGNORE INTO telegram_events(id,room,kind,owner,ref) VALUES (?,?,?,?,?)');
-  const saveEventIp = db.prepare('INSERT OR IGNORE INTO telegram_event_ip VALUES (?,?,?)');
-  const saveAccountIp = db.prepare(`INSERT OR IGNORE INTO telegram_event_ip
-    SELECT id, ?, ? FROM telegram_events WHERE owner=? AND kind='account' AND sent=0`);
-  const readEventIp = db.prepare('SELECT ip FROM telegram_event_ip WHERE event_id=? AND expires>?');
-  const deleteEventIp = db.prepare('DELETE FROM telegram_event_ip WHERE event_id=?');
-  const expireEventIps = db.prepare('DELETE FROM telegram_event_ip WHERE expires<=?');
-  const eventIpLifetime = 24 * 60 * 60 * 1000;
-  const requestIps = new Map();
   const removeVisit = db.prepare('DELETE FROM novex_visits WHERE id=?');
   function stopVisit(visit) {
     visitEvent.run('leave:'+visit.id,visit.room,'leave',visit.owner,String(visit.last_seen+inactivity));
@@ -124,10 +110,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
       const id = randomUUID();
       const room = depositRoom.get(owner) ? 2 : 1;
       db.prepare('INSERT INTO novex_visits VALUES (?,?,?,?)').run(owner,id,now,room);
-      const eventId = 'visit:'+id;
-      visitEvent.run(eventId,room,'visit',owner,String(now));
-      const ip = requestIps.get(owner);
-      if (ip) saveEventIp.run(eventId,ip,now+eventIpLifetime);
+      visitEvent.run('visit:'+id,room,'visit',owner,String(now));
     });
   }
   function closeExpiredVisits(now=Date.now()) {
@@ -151,15 +134,6 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
     for (const [kind,signal] of signals) {
       if (signal) observe.run(owner,kind,createHmac('sha256',riskKey).update(kind+':'+signal).digest('hex'),now);
     }
-  }
-  function observeRequest(owner,context) {
-    observeRisk(owner,context);
-    if (!configured || !context.ip || !isIP(context.ip)) return;
-    const {ip} = context;
-    // The presence handler records its visit synchronously after observing the request.
-    requestIps.set(owner,ip);
-    queueMicrotask(() => requestIps.delete(owner));
-    saveAccountIp.run(ip,Date.now()+eventIpLifetime,owner);
   }
   const backfillIps = db.prepare(`SELECT owner,ip,created AS observed FROM support_context
     JOIN support_messages USING(id)
@@ -312,7 +286,6 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
   };
   async function deliver(event) {
     const chat = chats[event.room-1];
-    const eventIp = readEventIp.get(event.id,Date.now())?.ip;
     if (event.kind==='account') {
       const warning = risk(event.owner);
       const message = [
@@ -321,7 +294,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
         '<b>🪪 ID гостя / аккаунта</b>\n<code>'+escapeHtml(event.owner)+'</code>',
         warning && '<b>⚠️ Проверка аккаунта</b>\n'+escapeHtml(warning)
       ].filter(Boolean).join('\n\n');
-      return sendReport(chat,message,geolocationKeys(eventIp));
+      return sendReport(chat,message);
     }
     if (event.kind==='basic') {
       const {activatedAt} = assets.node(event.owner);
@@ -333,15 +306,15 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
         userLabel(event.owner) + (account ? '\n🪪 ID NOVEX: <code>'+escapeHtml(event.owner)+'</code>' : ''),
         warning && '<b>⚠️ Проверка аккаунта</b>\n'+escapeHtml(warning)
       ].filter(Boolean).join('\n\n');
-      return sendReport(chat,message,geolocationKeys(ip));
+      const keys = ip ? [[{text:'🌍 Проверить геолокацию IP',url:'https://ipinfo.io/'+encodeURIComponent(ip)}]] : undefined;
+      return sendReport(chat,message,keys);
     }
     if (event.kind==='visit' || event.kind==='leave') {
       const title = event.kind==='visit' ? '🟢 Зашёл на сайт NOVEX' : '⚪ Покинул сайт NOVEX';
       const note = event.kind==='leave' ? '\n⏱ 90 секунд без активности' : '';
       return sendReport(chat,'<b>'+title+'</b>\n🕒 '+dateLabel(Number(event.ref))+note+
         '\n\n'+userLabel(event.owner)+'\n🪪 ID NOVEX: <code>'+escapeHtml(event.owner)+'</code>'+
-        (risk(event.owner) ? '\n\n⚠️ '+escapeHtml(risk(event.owner)) : ''),
-        event.kind==='visit' ? geolocationKeys(eventIp) : undefined);
+        (risk(event.owner) ? '\n\n⚠️ '+escapeHtml(risk(event.owner)) : ''));
     }
     const row = event.kind==='withdrawal' ? withdraw(event.ref) : null;
     if (row) return send(chat,withdrawText(row),withdrawalKeys(row));
@@ -406,16 +379,8 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
   }
   const eventBatch = db.prepare("SELECT * FROM telegram_events WHERE sent=0 AND kind<>'basic-review' AND retry_at<=? ORDER BY rowid LIMIT 10");
   async function drain() {
-    const now = Date.now();
-    expireEventIps.run(now);
-    for (const event of eventBatch.all(now)) {
-      try {
-        await deliver(event);
-        visitTransaction(() => {
-          db.prepare('UPDATE telegram_events SET sent=1 WHERE id=?').run(event.id);
-          deleteEventIp.run(event.id);
-        });
-      }
+    for (const event of eventBatch.all(Date.now())) {
+      try { await deliver(event); db.prepare('UPDATE telegram_events SET sent=1 WHERE id=?').run(event.id); }
       catch { db.prepare('UPDATE telegram_events SET retry_at=? WHERE id=?').run(Date.now()+60000,event.id); }
     }
   }
@@ -435,8 +400,76 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
   function nodes(owner) {
     const basic = assets.node(owner);
     return [...(basic.deadline ? [{
-      id:'basic',name:'AI НОДА · Basic',activatedAt:basic.activatedAt,endAt:basic.deadline,status:basic.pausedAt ? 'inactive' : basic.deadline <= Date.now() ? 'done' : 'active'
+      id:'basic',name:'AI НОДА · Basic',activatedAt:basic.activatedAt,endAt:basic.deadline,claimed:basic.claimed,status:basic.pausedAt ? 'inactive' : basic.deadline <= Date.now() ? 'done' : 'active'
     }] : []),...paidNodes.list(owner)];
+  }
+  const usersPageSize = 5;
+  const basicOwnerCount = db.prepare('SELECT COUNT(*) AS count FROM basic_nodes');
+  const basicOwners = db.prepare(`
+    SELECT rowid AS id,owner FROM basic_nodes
+    ORDER BY activated_at DESC,owner LIMIT ? OFFSET ?
+  `);
+  const basicOwner = db.prepare('SELECT owner FROM basic_nodes WHERE rowid=?');
+  function pageNumber(value, pages) {
+    return Math.max(1,Math.min(pages,Number(value) || 1));
+  }
+  function pageButtons(page,pages,target) {
+    return [
+      ...(page>1 ? [button('<',target(page-1))] : []),
+      button(String(page),'users-page'),
+      ...(page<pages ? [button('>',target(page+1))] : [])
+    ];
+  }
+  function editUsersMessage(chat,message,text,keys) {
+    return api('editMessageText',{chat_id:chat,message_id:message,text,parse_mode:'HTML',
+      link_preview_options:{is_disabled:true},reply_markup:{inline_keyboard:keys}});
+  }
+  const mainMenu = () => Object.entries(commands).map(([key,label])=>[button(label,'cmd:'+key)]);
+  function showUsers(chat,message,requestedPage) {
+    const {count} = basicOwnerCount.get();
+    const pages = Math.max(1,Math.ceil(count/usersPageSize));
+    const page = pageNumber(requestedPage,pages);
+    const keys = basicOwners.all(usersPageSize,(page-1)*usersPageSize).map(({id,owner})=>{
+      const account = accountFor.get(owner);
+      const label = nickname(owner) || fallbackNickname(account) ||
+        (account ? 'VK ID '+account.vk_id : 'Гость '+owner.slice(0,12));
+      return [button(label,'user:'+id+':'+page+':1')];
+    });
+    if (count) keys.push(pageButtons(page,pages,index=>'users:'+index));
+    keys.push([button('‹ Меню NOVEX','users-menu')]);
+    return editUsersMessage(chat,message,count ? '<b>👤 Пользователи</b>\nЗапустили Basic: '+count :
+      '<b>👤 Пользователи</b>\nНоду Basic пока никто не запускал.',keys);
+  }
+  function nodeReport(node) {
+    const launchedAt = node.activatedAt ?? node.startAt;
+    const complete = node.status==='done';
+    const reward = node.id==='basic' ? (node.claimed ? 'Забрана' : 'Не забрана') :
+      (complete && node.paidHours===node.hours ? 'Забрана' : node.paidHours>0 ? 'Частично забрана' : 'Не забрана');
+    return [
+      '<b>'+escapeHtml(node.name)+'</b>',
+      'Статус: '+(node.status==='active' ? '🟢 В работе' : statuses[node.status]),
+      'Запуск: '+(Number.isFinite(launchedAt) ? dateLabel(launchedAt) : '—'),
+      (complete ? 'Завершение: ' : 'Плановое завершение: ')+
+        (Number.isFinite(node.endAt) && node.status!=='inactive' ? dateLabel(node.endAt) : '—'),
+      'Награда: '+reward
+    ].join('\n');
+  }
+  function showUser(chat,message,id,listPage,requestedPage) {
+    const row = basicOwner.get(id);
+    if (!row) return showUsers(chat,message,listPage);
+    const {owner} = row;
+    const list = nodes(owner).filter(node=>node.status!=='pending');
+    const pages = Math.max(1,Math.ceil(list.length/usersPageSize));
+    const page = pageNumber(requestedPage,pages);
+    const balance = availableUsdt(owner);
+    const offset = (page-1)*usersPageSize;
+    const text = '<b>Карточка NOVEX</b>\n'+userLabel(owner)+'\n💰 Доступный баланс: <b>'+
+      reportAmount(balance>0n ? balance : 0n)+'</b>\n\n'+
+      list.slice(offset,offset+usersPageSize).map(nodeReport).join('\n\n');
+    const keys = [];
+    if (pages>1) keys.push(pageButtons(page,pages,index=>'user:'+id+':'+listPage+':'+index));
+    keys.push([button('‹ Пользователи','users:'+listPage)]);
+    return editUsersMessage(chat,message,text,keys);
   }
   // Store opaque short tokens for callback payloads (Telegram limits these to 64 bytes).
   db.exec('CREATE TABLE IF NOT EXISTS telegram_actions (id TEXT PRIMARY KEY,owner TEXT NOT NULL,node TEXT NOT NULL)');
@@ -551,7 +584,19 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
     try {
       if (callback) {
         await api('answerCallbackQuery',{callback_query_id:callback.id});
-        const [action,id] = (callback.data ?? '').split(':');
+        const [action,id,listPage,detailPage] = (callback.data ?? '').split(':');
+        if (chat===chats[1]) {
+          if (action==='cmd' && id==='users') return await showUsers(chat,message.message_id,1);
+          if (action==='users' && /^\d{1,12}$/.test(id ?? '')) {
+            return await showUsers(chat,message.message_id,id);
+          }
+          if (action==='user' && /^\d{1,15}$/.test(id ?? '') &&
+              /^\d{1,12}$/.test(listPage ?? '') && /^\d{1,12}$/.test(detailPage ?? '')) {
+            return await showUser(chat,message.message_id,Number(id),listPage,detailPage);
+          }
+          if (action==='users-menu') return await editUsersMessage(chat,message.message_id,'<b>Меню NOVEX</b>',mainMenu());
+          if (action==='users-page') return;
+        }
         if (chat===chats[1] && ['ns','np','nr'].includes(action)) return await nodeStatus(chat,id,action);
         if (chat===chats[1] && action==='ba') {
           await api('editMessageReplyMarkup',{chat_id:chat,message_id:message.message_id,reply_markup:{inline_keyboard:[]}});
@@ -577,7 +622,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
         return;
       }
       if (chat===chats[1] && /^\/menu(?:@\w+)?$/.test(message.text ?? '')) {
-        await send(chat,'Меню NOVEX',Object.entries(commands).map(([key,label])=>[button(label,'cmd:'+key)]));
+        await send(chat,'Меню NOVEX',mainMenu());
         return;
       }
       const context = prompts.get(chat,message.reply_to_message?.message_id ?? 0,actor,Date.now());
@@ -612,5 +657,5 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,token,chats}) {
       .catch(()=>console.error('Telegram menu setup unavailable'));
     void poll();
   }
-  return {reportVisit,observeRisk:observeRequest,credits,nickname,setNickname,support,supportRows:owner=>supportRows.all(owner),supportMedia};
+  return {reportVisit,observeRisk,credits,nickname,setNickname,support,supportRows:owner=>supportRows.all(owner),supportMedia};
 }
