@@ -934,7 +934,7 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
 
 const withdrawRewardsPage = 'https://novex.us.com/screens/03.html';
 
-function renderRewardCampaignEmail(lines) {
+function renderRewardCampaignEmail(lines, nodeNames = []) {
   const block = rewardEmailTemplate.match(
     /<table role="presentation"[^>]*bgcolor="#eef7f4"[^>]*>[\s\S]*?<\/table>/
   )[0];
@@ -946,8 +946,20 @@ function renderRewardCampaignEmail(lines) {
   );
   return rewardEmailTemplate
     .replace('Ваша нода <strong>{{NODE_NAME}}</strong> завершила фарминг. Награду можно забрать в личном кабинете NOVEX.',
-      'Проверьте награды завершённых нод в личном кабинете NOVEX.')
+      () => rewardCampaignIntro(nodeNames, lines.some(line => line[3] === nodesPage),
+        name => '<strong>' + escapeHtml(name) + '</strong>'))
     .replace(block,cards.join('<div style="height:16px;line-height:16px" aria-hidden="true">&nbsp;</div>'));
+}
+
+function rewardCampaignIntro(nodeNames, canClaim, formatName = name => name) {
+  if (!nodeNames.length) return 'Проверьте награды завершённых нод в личном кабинете NOVEX.';
+  const names = nodeNames.map(formatName).join(', ');
+  const completed = nodeNames.length === 1
+    ? 'Ваша нода ' + names + ' завершила фарминг.'
+    : 'Ваши ноды ' + names + ' завершили фарминг.';
+  return completed + (canClaim
+    ? ' Награду можно забрать в личном кабинете NOVEX.'
+    : ' Награду можно вывести в личном кабинете NOVEX.');
 }
 
 const rewardCampaignId = 'novex-completed-rewards-v1';
@@ -975,8 +987,10 @@ async function runRewardCampaign(db, availableUsdt, quoteRub, mode) {
   `);
   const basic = db.prepare('SELECT claimed_at FROM basic_nodes WHERE owner=?');
   const paid = db.prepare(`
-    SELECT yield_per_hour, hours, paid_hours, COALESCE(activated_at,started_at) AS activated_at FROM paid_nodes
+    SELECT COALESCE(NULLIF(TRIM(name),''),'AI Нода') AS name, yield_per_hour, hours, paid_hours,
+      COALESCE(activated_at,started_at) AS activated_at FROM paid_nodes
     WHERE owner=? AND started_at IS NOT NULL AND started_at + hours*3600000 <= COALESCE(paused_at,?)
+    ORDER BY started_at,id
   `);
   // The account ledger pools USDT. Count all later outflows against node rewards
   // first so deposits cannot be mistaken for an unwithdrawn node reward.
@@ -1024,7 +1038,11 @@ async function runRewardCampaign(db, availableUsdt, quoteRub, mode) {
       const available = availableUsdt(owner);
       if (remaining > 0n && available > 0n) balance = remaining < available ? remaining : available;
     }
-    if (unclaimed > 0n || balance > 0n) return {email:profile.email,unclaimed,balance};
+    if (unclaimed > 0n || balance > 0n) {
+      const nodeNames = nodes.map(row => row.name);
+      if (profile.basic_done) nodeNames.unshift('AI Нода · Basic');
+      return {email:profile.email,unclaimed,balance,nodeNames};
+    }
   };
   const now = Date.now();
   const recipients = completed.all(now,now).map(({owner}) => owner).filter(owner => {
@@ -1069,11 +1087,12 @@ async function runRewardCampaign(db, availableUsdt, quoteRub, mode) {
     if (current.balance > 0n) {
       lines.push(['Награды нод к выводу',display(current.balance),'Вывести награды',withdrawRewardsPage]);
     }
-    const html = renderRewardCampaignEmail(lines);
+    const html = renderRewardCampaignEmail(lines, current.nodeNames);
     const message = {
       from:process.env.REWARD_EMAIL_FROM.trim(), to:[current.email],
       subject:'Награды завершённых нод — NOVEX', html,
-      text:lines.map(([label,value,action,url]) => label + ' — ' + value + '\n' + action + ': ' + url).join('\n\n')
+      text:rewardCampaignIntro(current.nodeNames,current.unclaimed > 0n) + '\n\n' +
+        lines.map(([label,value,action,url]) => label + ' — ' + value + '\n' + action + ': ' + url).join('\n\n')
     };
     if (process.env.REWARD_EMAIL_REPLY_TO?.trim()) message.reply_to = process.env.REWARD_EMAIL_REPLY_TO.trim();
     const snapshot = {email:current.email,unclaimed:String(current.unclaimed),balance:String(current.balance)};
