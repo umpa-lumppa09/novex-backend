@@ -389,7 +389,7 @@ async function start() {
     startRewardEmails(db, owner => {
       const units = available(owner,'USDT');
       return formatUnits(units > 0n ? units : 0n,18);
-    });
+    }, withdrawals.quote);
   }
   const hashOperator = value => createHmac('sha256',operatorSecret).update(value).digest('hex');
   function operatorMessage(owner, period) {
@@ -737,6 +737,8 @@ async function start() {
 // Reward completion email delivery
 
 const minute = 60_000;
+const day = 24 * 60 * minute;
+const rubles = new Intl.NumberFormat('ru-RU',{style:'currency',currency:'RUB',maximumFractionDigits:0});
 const retryWindow = 23 * 60 * minute;
 const subject = 'Ваша нода завершила фарминг — NOVEX';
 const banner = 'https://novex.us.com/assets/novex-reward-banner.jpg';
@@ -744,7 +746,7 @@ const nodesPage = 'https://novex.us.com/screens/23.html';
 const escapeHtml = value => String(value).replace(/[&<>"']/g, char =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
 
-function startRewardEmails(db, availableUsdt) {
+function startRewardEmails(db, availableUsdt, quoteRub) {
   const apiKey = process.env.RESEND_API_KEY?.trim();
   const from = process.env.REWARD_EMAIL_FROM?.trim();
   const replyTo = process.env.REWARD_EMAIL_REPLY_TO?.trim();
@@ -776,7 +778,7 @@ function startRewardEmails(db, availableUsdt) {
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#eef7f4" style="border-radius:10px">
             <tr><td class="reward-amount" valign="middle" style="padding:14px 16px">
               <p style="margin:0;color:#315653;font-size:14px">Доступно к выводу</p>
-              <p style="margin:2px 0 0;color:#10232a;font-size:24px;font-weight:bold">{{WITHDRAWABLE_USDT}} USDT</p>
+              <p style="margin:2px 0 0;color:#10232a;font-size:24px;font-weight:bold">{{WITHDRAWABLE_USDT}} USDT<span style="font-size:0.72em;font-weight:600;white-space:nowrap">{{RUB_ESTIMATE}}</span></p>
             </td><td class="reward-action" align="right" valign="middle" style="padding:14px 16px">
               <a href="https://novex.us.com/screens/23.html" style="display:inline-block;background:#10232a;border:1px solid #10232a;border-radius:10px;padding:12px 16px;color:#ffffff;font-weight:bold;text-decoration:none;white-space:nowrap">Забрать награду</a>
             </td></tr>
@@ -804,7 +806,11 @@ function startRewardEmails(db, availableUsdt) {
   db.prepare('INSERT OR IGNORE INTO reward_email_settings VALUES (1,?)').run(Date.now());
   const {started_at: startedAt} = db.prepare('SELECT started_at FROM reward_email_settings WHERE id=1').get();
 
-  const completed = db.prepare(`
+  if (!db.prepare('PRAGMA table_info(reward_emails)').all().some(column => column.name === 'accepted_at')) {
+    db.exec('ALTER TABLE reward_emails ADD COLUMN accepted_at INTEGER');
+  }
+
+  const eligibleNodes = `
     WITH nodes AS (
       SELECT 'basic' AS kind, b.owner AS node_id, b.owner, 'AI Нода · Basic' AS name,
         b.deadline AS finished_at FROM basic_nodes b
@@ -812,16 +818,31 @@ function startRewardEmails(db, availableUsdt) {
       UNION ALL
       SELECT 'paid', p.id, p.owner, p.name, p.started_at + p.hours * 3600000
         FROM paid_nodes p WHERE p.started_at IS NOT NULL AND p.paused_at IS NULL AND p.paid_hours < p.hours
+    ), eligible AS (
+      SELECT n.*, e.email, n.kind || ':' || n.node_id || ':' || n.finished_at AS id
+      FROM nodes n JOIN email_accounts e ON e.owner=n.owner
+      WHERE n.finished_at >= ? AND n.finished_at <= ?
     )
-    SELECT n.*, e.email FROM nodes n JOIN email_accounts e ON e.owner=n.owner
-    WHERE n.finished_at >= ? AND n.finished_at <= ?
-      AND NOT EXISTS (SELECT 1 FROM reward_emails q
-        WHERE q.id=n.kind || ':' || n.node_id || ':' || n.finished_at)
-    ORDER BY n.finished_at LIMIT 50
+  `;
+  const completed = db.prepare(eligibleNodes + `
+    SELECT n.*, 0 AS reminder FROM eligible n
+    WHERE NOT EXISTS (SELECT 1 FROM reward_emails q WHERE q.id=n.id)
+    UNION ALL
+    SELECT n.*, 1 FROM eligible n JOIN reward_emails first ON first.id=n.id
+    WHERE first.status='accepted' AND first.accepted_at + ? <= ?
+      AND NOT EXISTS (SELECT 1 FROM reward_emails q WHERE q.id=n.id || ':reminder-1')
+    UNION ALL
+    SELECT n.*, 2 FROM eligible n JOIN reward_emails first ON first.id=n.id
+    JOIN reward_emails second ON second.id=n.id || ':reminder-1'
+    WHERE first.status='accepted' AND second.status='accepted'
+      AND first.accepted_at + ? <= ? AND second.accepted_at + ? <= ?
+      AND NOT EXISTS (SELECT 1 FROM reward_emails q WHERE q.id=n.id || ':reminder-2')
+    ORDER BY finished_at LIMIT 50
   `);
+  const stillEligible = db.prepare(eligibleNodes + 'SELECT email FROM eligible WHERE id=?');
   const enqueue = db.prepare('INSERT OR IGNORE INTO reward_emails(id,payload,next_at,expires_at) VALUES (?,?,?,?)');
   const pending = db.prepare("SELECT * FROM reward_emails WHERE status='pending' AND next_at<=? ORDER BY next_at LIMIT 10");
-  const finish = db.prepare('UPDATE reward_emails SET status=?, payload=NULL WHERE id=?');
+  const finish = db.prepare('UPDATE reward_emails SET status=?, payload=NULL, accepted_at=? WHERE id=?');
   const retry = db.prepare('UPDATE reward_emails SET attempts=attempts+1,next_at=? WHERE id=?');
   const expire = db.prepare("UPDATE reward_emails SET status='expired',payload=NULL WHERE status='pending' AND expires_at<=?");
 
@@ -832,19 +853,31 @@ function startRewardEmails(db, availableUsdt) {
     try {
       const now = Date.now();
       expire.run(now);
-      for (const node of completed.all(startedAt, now)) {
-        const id = [node.kind, node.node_id, node.finished_at].join(':');
+      const nodes = completed.all(startedAt,now,day,now,2*day,now,day,now);
+      const rate = nodes.length ? await quoteRub().then(quote => Number(quote.rate)).catch(() => null) : null;
+      for (const node of nodes) {
+        const id = node.reminder ? node.id + ':reminder-' + node.reminder : node.id;
         const amount = availableUsdt(node.owner);
-        const html = template.replace(/{{(NODE_NAME|WITHDRAWABLE_USDT)}}/g, (_, field) =>
-          escapeHtml(field === 'NODE_NAME' ? node.name : amount));
-        const text = `Ваша нода «${node.name}» завершила фарминг. Доступно к выводу на момент подготовки письма: ${amount} USDT. Забрать награду: ${nodesPage}`;
-        const message = {from,to:[node.email],subject,html,text};
+        const estimate = rate && Number.isFinite(rate * Number(amount))
+          ? ' ≈ ' + rubles.format(rate * Number(amount))
+          : '';
+        const fields = {NODE_NAME:node.name,WITHDRAWABLE_USDT:amount,RUB_ESTIMATE:estimate};
+        const html = template.replace(/{{(NODE_NAME|WITHDRAWABLE_USDT|RUB_ESTIMATE)}}/g, (_, field) =>
+          escapeHtml(fields[field]));
+        const text = `Ваша нода «${node.name}» завершила фарминг. Доступно к выводу на момент подготовки письма: ${amount} USDT${estimate}. Забрать награду: ${nodesPage}`;
+        const message = {from,to:[node.email],subject:node.reminder ? 'Напоминание о награде — NOVEX' : subject,html,text};
         if (replyTo) message.reply_to = replyTo;
         enqueue.run(id, JSON.stringify(message), now, now + retryWindow);
       }
       for (const job of pending.all(now)) {
         if (Date.now() >= job.expires_at) {
-          finish.run('expired',job.id);
+          finish.run('expired',null,job.id);
+          continue;
+        }
+        const nodeId = job.id.replace(/:reminder-[12]$/, '');
+        const recipient = stillEligible.get(startedAt,Date.now(),nodeId);
+        if (!recipient || recipient.email !== JSON.parse(job.payload).to[0]) {
+          finish.run('cancelled',null,job.id);
           continue;
         }
         let response;
@@ -863,12 +896,12 @@ function startRewardEmails(db, availableUsdt) {
           console.error('Reward email: HTTPS request failed');
         }
         if (response?.ok) {
-          finish.run('accepted',job.id);
+          finish.run('accepted',Date.now(),job.id);
         } else {
           const status = response?.status;
           if (status) console.error('Reward email: Resend HTTP %d',status);
           if ([400,422].includes(status)) {
-            finish.run('rejected',job.id);
+            finish.run('rejected',null,job.id);
           } else {
             const delay = Math.min(60,2 ** Math.min(job.attempts,6)) * minute;
             retry.run(Date.now() + delay,job.id);
