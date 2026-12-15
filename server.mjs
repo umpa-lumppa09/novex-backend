@@ -201,7 +201,7 @@ async function vkRequest(path,params,body) {
   return data;
 }
 
-async function start() {
+async function start(campaignMode) {
   const enabled = process.env.PAYMENTS_ENABLED === 'true' && process.env.NOVEX_DB_MAINTENANCE !== 'true';
   const origin = process.env.CHECKOUT_ORIGIN;
   let invoices;
@@ -256,7 +256,7 @@ async function start() {
     });
 
     let checking = false;
-    setInterval(async () => {
+    if (!campaignMode) setInterval(async () => {
       if (checking) return;
       checking = true;
       try { await Promise.allSettled([direct.poll(),shared.scan().catch(() => console.error('Invoice scan unavailable'))]); }
@@ -284,7 +284,7 @@ async function start() {
         ON contract_invoices.invoice_id=invoices.id WHERE address_index>? ORDER BY address_index LIMIT 25`);
       let cursor = 0;
       let checking = false;
-      setInterval(async () => {
+      if (!campaignMode) setInterval(async () => {
         if (checking) return;
         checking = true;
         try {
@@ -349,7 +349,7 @@ async function start() {
     let checking = false;
     let cursor = 0;
     const pending = db.prepare('SELECT * FROM invoices WHERE address_index>? ORDER BY address_index LIMIT 25');
-    setInterval(async () => {
+    if (!campaignMode) setInterval(async () => {
       if (checking) return;
       checking = true;
       try {
@@ -376,7 +376,7 @@ async function start() {
   }
 
   if (db) telegram = makeTelegram(db,{
-    withdrawals,paidNodes,assets,token:process.env.TELEGRAM_BOT_TOKEN,
+    withdrawals,paidNodes,assets,token:campaignMode ? undefined : process.env.TELEGRAM_BOT_TOKEN,
     chats:[process.env.TELEGRAM_CHAT_1_ID,process.env.TELEGRAM_CHAT_2_ID,process.env.TELEGRAM_CHAT_3_ID]
   });
 
@@ -385,6 +385,15 @@ async function start() {
   const grossAmount = owner => direct.balance(owner) + shared.balance(owner) +
     (invoices?.balance(owner) ?? 0n) + assets.quantity(owner,'USDT') + assets.bonus(owner) + paidNodes.balance(owner) + telegram.credits(owner);
   const available = (owner,asset) => asset === 'USDT' ? grossAmount(owner) - withdrawals.spent(owner) : assets.quantity(owner,asset);
+  if (campaignMode) {
+    if (!enabled || !db) throw new Error('Включите рабочий режим бэкенда перед запуском рассылки.');
+    try {
+      await runRewardCampaign(db, owner => available(owner,'USDT'), withdrawals.quote, campaignMode);
+    } finally {
+      db.close();
+    }
+    return;
+  }
   if (enabled && db) {
     startRewardEmails(db, owner => {
       const units = available(owner,'USDT');
@@ -735,7 +744,6 @@ async function start() {
 }
 
 // Reward completion email delivery
-
 const minute = 60_000;
 const day = 24 * 60 * minute;
 const rubles = new Intl.NumberFormat('ru-RU',{style:'currency',currency:'RUB',maximumFractionDigits:0});
@@ -746,13 +754,7 @@ const nodesPage = 'https://novex.us.com/screens/23.html';
 const escapeHtml = value => String(value).replace(/[&<>"']/g, char =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
 
-function startRewardEmails(db, availableUsdt, quoteRub) {
-  const apiKey = process.env.RESEND_API_KEY?.trim();
-  const from = process.env.REWARD_EMAIL_FROM?.trim();
-  const replyTo = process.env.REWARD_EMAIL_REPLY_TO?.trim();
-  if (!apiKey || !from) return;
-
-  const template = `<!doctype html>
+const rewardEmailTemplate = `<!doctype html>
 <html lang="ru">
 <head>
   <meta charset="utf-8">
@@ -791,6 +793,14 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
 </body>
 </html>
 `;
+
+function startRewardEmails(db, availableUsdt, quoteRub) {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.REWARD_EMAIL_FROM?.trim();
+  const replyTo = process.env.REWARD_EMAIL_REPLY_TO?.trim();
+  if (!apiKey || !from) return;
+
+
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS reward_email_settings (
@@ -862,7 +872,7 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
           ? ' ≈ ' + rubles.format(rate * Number(amount))
           : '';
         const fields = {NODE_NAME:node.name,WITHDRAWABLE_USDT:amount,RUB_ESTIMATE:estimate};
-        const html = template.replace(/{{(NODE_NAME|WITHDRAWABLE_USDT|RUB_ESTIMATE)}}/g, (_, field) =>
+        const html = rewardEmailTemplate.replace(/{{(NODE_NAME|WITHDRAWABLE_USDT|RUB_ESTIMATE)}}/g, (_, field) =>
           escapeHtml(fields[field]));
         const text = `Ваша нода «${node.name}» завершила фарминг. Доступно к выводу на момент подготовки письма: ${amount} USDT${estimate}. Забрать награду: ${nodesPage}`;
         const message = {from,to:[node.email],subject:node.reminder ? 'Напоминание о награде — NOVEX' : subject,html,text};
@@ -922,4 +932,178 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
   return () => clearInterval(timer);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await start();
+const rewardCampaignId = 'novex-completed-rewards-v1';
+
+async function runRewardCampaign(db, availableUsdt, quoteRub, mode) {
+  db.exec('PRAGMA busy_timeout=5000');
+  if (mode === 'send' && (!process.env.RESEND_API_KEY?.trim() || !process.env.REWARD_EMAIL_FROM?.trim())) {
+    throw new Error('Укажите RESEND_API_KEY и REWARD_EMAIL_FROM.');
+  }
+
+  const completed = db.prepare(`
+    SELECT e.owner, e.email FROM email_accounts e
+    WHERE e.email <> '' AND e.password_hash <> '' AND (
+      EXISTS (SELECT 1 FROM basic_nodes b WHERE b.owner=e.owner AND b.paused_at IS NULL AND b.deadline<=?)
+      OR EXISTS (SELECT 1 FROM paid_nodes p WHERE p.owner=e.owner AND p.started_at IS NOT NULL
+        AND p.started_at + p.hours*3600000 <= COALESCE(p.paused_at,?))
+    )
+    ORDER BY e.owner
+  `);
+  const eligible = db.prepare(`
+    SELECT e.email,
+      EXISTS (SELECT 1 FROM basic_nodes b WHERE b.owner=e.owner
+        AND b.paused_at IS NULL AND b.deadline<=?) AS basic_done
+    FROM email_accounts e WHERE e.owner=? AND e.email <> '' AND e.password_hash <> ''
+  `);
+  const basic = db.prepare('SELECT claimed_at FROM basic_nodes WHERE owner=?');
+  const paid = db.prepare(`
+    SELECT yield_per_hour, hours, paid_hours, COALESCE(activated_at,started_at) AS activated_at FROM paid_nodes
+    WHERE owner=? AND started_at IS NOT NULL AND started_at + hours*3600000 <= COALESCE(paused_at,?)
+  `);
+  // The account ledger pools USDT. Count all later outflows against node rewards
+  // first so deposits cannot be mistaken for an unwithdrawn node reward.
+  const rewardOutflows = db.prepare(`
+    SELECT units FROM withdrawals WHERE owner=? AND created_at>=? AND status IN ('processing','paid')
+    UNION ALL SELECT debit FROM asset_swaps WHERE owner=? AND created_at>=? AND source='USDT'
+    UNION ALL SELECT cost FROM paid_nodes WHERE owner=? AND COALESCE(activated_at,started_at)>=?
+  `);
+  const hasQueue = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reward_campaign_deliveries'").get();
+  if (mode === 'send') {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS reward_campaign_deliveries (
+        campaign TEXT NOT NULL, owner TEXT NOT NULL,
+        status TEXT NOT NULL, payload TEXT, first_attempt_at INTEGER NOT NULL,
+        lease_until INTEGER NOT NULL, PRIMARY KEY(campaign,owner)
+      );
+    `);
+  }
+  const lookup = (mode === 'send' || hasQueue) && db.prepare(
+    'SELECT * FROM reward_campaign_deliveries WHERE campaign=? AND owner=?');
+  const amounts = (owner,now) => {
+    const profile = eligible.get(now,owner);
+    if (!profile) return;
+    const nodes = paid.all(owner,now);
+    if (!profile.basic_done && !nodes.length) return;
+    const basicClaimedAt = profile.basic_done ? basic.get(owner)?.claimed_at : null;
+    const basicReward = parseUnits('5',18);
+    let unclaimed = profile.basic_done && basicClaimedAt === null ? basicReward : 0n;
+    let claimed = basicClaimedAt === null ? 0n : basicReward;
+    let firstPossibleClaim = basicClaimedAt ?? Infinity;
+    for (const row of nodes) {
+      const hourly = parseUnits(row.yield_per_hour,18);
+      const paidHours = Math.max(0,Math.min(row.hours,row.paid_hours));
+      unclaimed += hourly * BigInt(row.hours-paidHours);
+      if (paidHours > 0) {
+        claimed += hourly * BigInt(paidHours);
+        firstPossibleClaim = Math.min(firstPossibleClaim,row.activated_at+3600000);
+      }
+    }
+    let balance = 0n;
+    if (claimed > 0n) {
+      const spent = rewardOutflows.all(owner,firstPossibleClaim,owner,firstPossibleClaim,owner,firstPossibleClaim)
+        .reduce((sum,row) => sum + BigInt(row.units),0n);
+      const remaining = claimed-spent;
+      const available = availableUsdt(owner);
+      if (remaining > 0n && available > 0n) balance = remaining < available ? remaining : available;
+    }
+    if (unclaimed > 0n || balance > 0n) return {email:profile.email,unclaimed,balance};
+  };
+  const now = Date.now();
+  const recipients = completed.all(now,now).map(({owner}) => owner).filter(owner => {
+    const job = lookup && lookup.get(rewardCampaignId,owner);
+    return (!job || (job.status === 'pending' && job.first_attempt_at + retryWindow > now)) && amounts(owner,now);
+  });
+
+  console.log('Получателей к отправке: %d',recipients.length);
+  if (mode === 'preview' || recipients.length === 0) return;
+
+  const rate = await quoteRub().then(quote => Number(quote.rate)).catch(() => null);
+  const display = units => {
+    const usdt = formatUnits(units,18);
+    const rub = Number(usdt) * rate;
+    return usdt + ' USDT' + (rate > 0 && Number.isFinite(rub) ? ' ≈ ' + rubles.format(rub) : '');
+  };
+  const reserve = db.prepare(`
+    INSERT INTO reward_campaign_deliveries VALUES (?,?,'pending',?,?,?)
+    ON CONFLICT(campaign,owner) DO UPDATE SET lease_until=excluded.lease_until
+    WHERE status='pending' AND lease_until<=? AND first_attempt_at>?
+    RETURNING payload,lease_until
+  `);
+  const settle = db.prepare(`
+    UPDATE reward_campaign_deliveries SET status=?,payload=NULL,lease_until=0
+    WHERE campaign=? AND owner=? AND lease_until=?
+  `);
+  const release = db.prepare(`
+    UPDATE reward_campaign_deliveries SET lease_until=0
+    WHERE campaign=? AND owner=? AND lease_until=?
+  `);
+
+  let accepted = 0;
+  let failed = 0;
+  for (const owner of recipients) {
+    const at = Date.now();
+    const current = amounts(owner,at);
+    if (!current) continue;
+    const lines = [];
+    if (current.unclaimed > 0n) lines.push(['К получению за ноды',display(current.unclaimed)]);
+    if (current.balance > 0n) lines.push(['Награды нод к выводу',display(current.balance)]);
+    const [label,value] = lines[0];
+    const html = rewardEmailTemplate
+      .replace('Ваша нода <strong>{{NODE_NAME}}</strong> завершила фарминг. Награду можно забрать в личном кабинете NOVEX.',
+        'Проверьте награды завершённых нод в личном кабинете NOVEX.')
+      .replace('Доступно к выводу',label)
+      .replace(/{{WITHDRAWABLE_USDT}} USDT<span[^>]*>{{RUB_ESTIMATE}}<\/span>/,
+        escapeHtml(value) + (lines[1] ? '<br><span style="font-size:0.72em">' + escapeHtml(lines[1].join(' — ')) + '</span>' : ''));
+    const message = {
+      from:process.env.REWARD_EMAIL_FROM.trim(), to:[current.email],
+      subject:'Награды завершённых нод — NOVEX', html,
+      text:lines.map(line => line.join(' — ')).join('\n') + '\nЗабрать награду: ' + nodesPage
+    };
+    if (process.env.REWARD_EMAIL_REPLY_TO?.trim()) message.reply_to = process.env.REWARD_EMAIL_REPLY_TO.trim();
+    const snapshot = {email:current.email,unclaimed:String(current.unclaimed),balance:String(current.balance)};
+    const job = reserve.get(rewardCampaignId,owner,JSON.stringify({snapshot,message}),at,at+minute,at,at-retryWindow);
+    if (!job) continue;
+
+    const saved = JSON.parse(job.payload);
+    if (JSON.stringify(saved.snapshot) !== JSON.stringify(snapshot)) {
+      settle.run('cancelled',rewardCampaignId,owner,job.lease_until);
+      continue;
+    }
+    try {
+      const response = await fetch('https://api.resend.com/emails',{
+        method:'POST',
+        headers:{
+          Authorization:'Bearer ' + process.env.RESEND_API_KEY.trim(),
+          'Content-Type':'application/json',
+          'Idempotency-Key':rewardCampaignId+'/'+createHash('sha256').update(owner).digest('hex')
+        },
+        body:JSON.stringify(saved.message),signal:AbortSignal.timeout(10_000)
+      });
+      if (response.ok) {
+        settle.run('accepted',rewardCampaignId,owner,job.lease_until);
+        accepted++;
+      } else {
+        failed++;
+        console.error('Reward campaign: Resend HTTP %d',response.status);
+        release.run(rewardCampaignId,owner,job.lease_until);
+        if ([401,403,429].includes(response.status)) break;
+      }
+      await response.body?.cancel().catch(() => {});
+    } catch (error) {
+      failed++;
+      console.error('Reward campaign interrupted: %s',error.code ?? error.name);
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve,600));
+  }
+  console.log('Resend принял: %d. Ошибок: %d.',accepted,failed);
+  if (failed) process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const command = process.argv[2];
+  if (command === 'reward-campaign-preview') await start('preview');
+  else if (command === 'reward-campaign-send' && process.argv[3] === '--confirm') await start('send');
+  else if (command) throw new Error('Команды: reward-campaign-preview или reward-campaign-send --confirm');
+  else await start();
+}
