@@ -794,6 +794,124 @@ const rewardEmailTemplate = `<!doctype html>
 </html>
 `;
 
+function makeWithdrawalNotices(db, availableUsdt) {
+  const wait = 12 * 60 * minute;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS reward_claim_events (
+      id INTEGER PRIMARY KEY, kind TEXT NOT NULL, node_id TEXT NOT NULL,
+      owner TEXT NOT NULL, amount TEXT NOT NULL, hours INTEGER NOT NULL,
+      credited_at INTEGER NOT NULL, observed_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS reward_claim_events_owner ON reward_claim_events(owner);
+    CREATE INDEX IF NOT EXISTS reward_claim_events_node ON reward_claim_events(kind,node_id);
+
+    CREATE TRIGGER IF NOT EXISTS reward_track_paid_claim
+    AFTER UPDATE OF paid_hours ON paid_nodes WHEN NEW.paid_hours > OLD.paid_hours
+    BEGIN
+      INSERT INTO reward_claim_events(kind,node_id,owner,amount,hours,credited_at,observed_at)
+      VALUES ('paid',NEW.id,NEW.owner,NEW.yield_per_hour,NEW.paid_hours-OLD.paid_hours,
+        CAST(unixepoch('subsec')*1000 AS INTEGER),CAST(unixepoch('subsec')*1000 AS INTEGER));
+    END;
+    CREATE TRIGGER IF NOT EXISTS reward_track_basic_claim
+    AFTER UPDATE OF claimed_at ON basic_nodes WHEN OLD.claimed_at IS NULL AND NEW.claimed_at IS NOT NULL
+    BEGIN
+      INSERT INTO reward_claim_events(kind,node_id,owner,amount,hours,credited_at,observed_at)
+      VALUES ('basic',NEW.owner,NEW.owner,'5',1,NEW.claimed_at,NEW.claimed_at);
+    END;
+
+    INSERT INTO reward_claim_events(kind,node_id,owner,amount,hours,credited_at,observed_at)
+    SELECT 'basic',b.owner,b.owner,'5',1,b.claimed_at,b.claimed_at FROM basic_nodes b
+    WHERE b.claimed_at IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM reward_claim_events c WHERE c.kind='basic' AND c.node_id=b.owner
+    );
+    INSERT INTO reward_claim_events(kind,node_id,owner,amount,hours,credited_at,observed_at)
+    SELECT 'paid',p.id,p.owner,p.yield_per_hour,p.paid_hours,COALESCE(p.activated_at,p.started_at)+3600000,
+      CAST(unixepoch('subsec')*1000 AS INTEGER) FROM paid_nodes p
+    WHERE p.paid_hours>0 AND p.started_at IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM reward_claim_events c WHERE c.kind='paid' AND c.node_id=p.id
+    );
+  `);
+  const completed = `
+    SELECT c.*, b.deadline AS finished_at, 'AI Нода · Basic' AS name
+    FROM reward_claim_events c JOIN basic_nodes b ON c.kind='basic' AND b.owner=c.node_id
+    WHERE b.paused_at IS NULL
+    UNION ALL
+    SELECT c.*, p.started_at+p.hours*3600000, p.name
+    FROM reward_claim_events c JOIN paid_nodes p ON c.kind='paid' AND p.id=c.node_id
+    WHERE p.started_at IS NOT NULL AND p.paused_at IS NULL
+  `;
+  const candidates = db.prepare(`
+    WITH completed AS (${completed}), latest AS (
+      SELECT MAX(c.id) AS id, c.owner FROM completed c
+      WHERE c.finished_at<=$now GROUP BY c.owner
+    )
+    , scheduled AS (
+      SELECT l.id,l.owner,e.email,first.accepted_at AS firstAcceptedAt,
+        CASE
+          WHEN first.status='accepted' AND second.status='accepted'
+            AND first.accepted_at + ${2*day} <= $now AND second.accepted_at + ${day} <= $now THEN 2
+          WHEN first.status='accepted' AND first.accepted_at + ${day} <= $now THEN 1
+          WHEN first.id IS NULL OR (first.status='cancelled' AND first.attempts=0) THEN 0
+        END AS reminder
+      FROM latest l JOIN email_accounts e ON e.owner=l.owner
+      LEFT JOIN reward_emails first ON first.id='withdrawal:'||l.id
+      LEFT JOIN reward_emails second ON second.id='withdrawal:'||l.id||':reminder-1'
+      WHERE e.email<>''
+    )
+    SELECT s.*, 'withdrawal:'||s.id ||
+      CASE WHEN s.reminder=0 THEN '' ELSE ':reminder-'||s.reminder END AS jobId
+    FROM scheduled s
+    WHERE s.reminder IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM reward_emails q WHERE q.id=jobId
+      AND (q.status<>'cancelled' OR q.attempts>0)
+    )
+    ORDER BY s.id
+  `);
+  const claims = db.prepare(`
+    SELECT * FROM (${completed}) WHERE owner=? AND finished_at<=? ORDER BY credited_at,id
+  `);
+  const recipient = db.prepare(`
+    SELECT c.id,c.owner,e.email FROM reward_claim_events c
+    JOIN email_accounts e ON e.owner=c.owner WHERE c.id=? AND e.email<>''
+  `);
+  const debits = db.prepare(`
+    SELECT units, created_at AS at FROM withdrawals
+      WHERE owner=? AND created_at>=? AND status IN ('processing','paid')
+    UNION ALL SELECT debit,created_at FROM asset_swaps WHERE owner=? AND created_at>=? AND source='USDT'
+    UNION ALL SELECT cost,COALESCE(activated_at,started_at) FROM paid_nodes
+      WHERE owner=? AND COALESCE(activated_at,started_at)>=?
+    ORDER BY at
+  `);
+  function amountFor(row, now, firstAcceptedAt = null) {
+    const credits = claims.all(row.owner,now);
+    if (!credits.length || Math.max(...credits.map(credit => credit.id)) !== row.id) return;
+    let lastActivity = Math.max(...credits.map(credit => Math.max(credit.finished_at,credit.observed_at)));
+    if (now-lastActivity < wait) return;
+    const outflows = debits.all(row.owner,credits[0].credited_at,row.owner,credits[0].credited_at,row.owner,credits[0].credited_at);
+    let nextCredit = 0;
+    let balance = 0n;
+    for (const debit of outflows) {
+      while (nextCredit < credits.length && credits[nextCredit].credited_at <= debit.at) {
+        const credit = credits[nextCredit++];
+        balance += parseUnits(credit.amount,18)*BigInt(credit.hours);
+      }
+      if (balance > 0n) {
+        lastActivity = Math.max(lastActivity,debit.at);
+        balance = balance > BigInt(debit.units) ? balance-BigInt(debit.units) : 0n;
+      }
+    }
+    for (const credit of credits.slice(nextCredit)) {
+      balance += parseUnits(credit.amount,18)*BigInt(credit.hours);
+    }
+    const available = parseUnits(availableUsdt(row.owner),18);
+    if (now-lastActivity >= wait && (firstAcceptedAt === null || lastActivity < firstAcceptedAt) &&
+        balance > 0n && available > 0n) {
+      return formatUnits(balance < available ? balance : available,18);
+    }
+  }
+  return {candidates,recipient,amountFor};
+}
+
 function startRewardEmails(db, availableUsdt, quoteRub) {
   const apiKey = process.env.RESEND_API_KEY?.trim();
   const from = process.env.REWARD_EMAIL_FROM?.trim();
@@ -856,6 +974,12 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
   const retry = db.prepare('UPDATE reward_emails SET attempts=attempts+1,next_at=? WHERE id=?');
   const expire = db.prepare("UPDATE reward_emails SET status='expired',payload=NULL WHERE status='pending' AND expires_at<=?");
 
+  const withdrawalNotices = makeWithdrawalNotices(db,availableUsdt);
+  const retryWithdrawal = db.prepare(`
+    UPDATE reward_emails SET status='pending',payload=?,next_at=?,expires_at=?,attempts=0
+    WHERE id=? AND status='cancelled' AND attempts=0
+  `);
+
   let busy = false;
   async function tick() {
     if (busy) return;
@@ -864,7 +988,35 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
       const now = Date.now();
       expire.run(now);
       const nodes = completed.all(startedAt,now,day,now,2*day,now,day,now);
-      const rate = nodes.length ? await quoteRub().then(quote => Number(quote.rate)).catch(() => null) : null;
+      const withdrawalsDue = [];
+      for (const row of withdrawalNotices.candidates.iterate({now})) {
+        const amount = withdrawalNotices.amountFor(row,now,row.firstAcceptedAt);
+        if (amount) withdrawalsDue.push({row,amount});
+        if (withdrawalsDue.length >= 10) break;
+      }
+      const rate = nodes.length || withdrawalsDue.length
+        ? await quoteRub().then(quote => Number(quote.rate)).catch(() => null)
+        : null;
+      if (rate > 0 && Number.isFinite(rate)) {
+        for (const {row,amount} of withdrawalsDue) {
+          const value = amount + ' USDT ≈ ' + rubles.format(Number(amount)*rate);
+          const title = 'Награды нод к выводу';
+          const message = {
+            from,to:[row.email],subject:row.reminder
+              ? 'Напоминание о выводе наград нод — NOVEX'
+              : 'Награды нод доступны к выводу — NOVEX',
+            html:renderRewardCampaignEmail([[title,value,'Вывести награды',withdrawRewardsPage]],[],
+              'Полученные награды за завершённые ноды доступны к выводу в личном кабинете NOVEX.'),
+            text:title + ' — ' + value + '\nВывести награды: ' + withdrawRewardsPage
+          };
+          if (replyTo) message.reply_to = replyTo;
+          const id = row.jobId;
+          const payload = JSON.stringify({message,amount,firstAcceptedAt:row.firstAcceptedAt});
+          if (!enqueue.run(id,payload,now,now+retryWindow).changes) {
+            retryWithdrawal.run(payload,now,now+retryWindow,id);
+          }
+        }
+      }
       for (const node of nodes) {
         const id = node.reminder ? node.id + ':reminder-' + node.reminder : node.id;
         const amount = availableUsdt(node.owner);
@@ -884,9 +1036,15 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
           finish.run('expired',null,job.id);
           continue;
         }
-        const nodeId = job.id.replace(/:reminder-[12]$/, '');
-        const recipient = stillEligible.get(startedAt,Date.now(),nodeId);
-        if (!recipient || recipient.email !== JSON.parse(job.payload).to[0]) {
+        const payload = JSON.parse(job.payload);
+        const withdrawal = job.id.startsWith('withdrawal:');
+        const message = withdrawal ? payload.message : payload;
+        const at = Date.now();
+        const recipient = withdrawal
+          ? withdrawalNotices.recipient.get(Number(job.id.split(':')[1]))
+          : stillEligible.get(startedAt,at,job.id.replace(/:reminder-[12]$/, ''));
+        if (!recipient || recipient.email !== message.to[0] ||
+            (withdrawal && withdrawalNotices.amountFor(recipient,at,payload.firstAcceptedAt) !== payload.amount)) {
           finish.run('cancelled',null,job.id);
           continue;
         }
@@ -899,7 +1057,7 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
               'Content-Type':'application/json',
               'Idempotency-Key':'novex-reward/' + createHash('sha256').update(job.id).digest('hex')
             },
-            body:job.payload,
+            body:JSON.stringify(message),
             signal:AbortSignal.timeout(10_000)
           });
         } catch {
@@ -934,7 +1092,7 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
 
 const withdrawRewardsPage = 'https://novex.us.com/screens/03.html';
 
-function renderRewardCampaignEmail(lines, nodeNames = []) {
+function renderRewardCampaignEmail(lines, nodeNames = [], intro) {
   const block = rewardEmailTemplate.match(
     /<table role="presentation"[^>]*bgcolor="#eef7f4"[^>]*>[\s\S]*?<\/table>/
   )[0];
@@ -946,7 +1104,7 @@ function renderRewardCampaignEmail(lines, nodeNames = []) {
   );
   return rewardEmailTemplate
     .replace('Ваша нода <strong>{{NODE_NAME}}</strong> завершила фарминг. Награду можно забрать в личном кабинете NOVEX.',
-      () => rewardCampaignIntro(nodeNames, lines.some(line => line[3] === nodesPage),
+      () => intro ?? rewardCampaignIntro(nodeNames, lines.some(line => line[3] === nodesPage),
         name => '<strong>' + escapeHtml(name) + '</strong>'))
     .replace(block,cards.join('<div style="height:16px;line-height:16px" aria-hidden="true">&nbsp;</div>'));
 }
