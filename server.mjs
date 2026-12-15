@@ -739,7 +739,7 @@ async function start() {
 const minute = 60_000;
 const retryWindow = 23 * 60 * minute;
 const subject = 'Ваша нода завершила фарминг — NOVEX';
-const banner = 'https://novex.us.com/assets/novex-reward-banner.png';
+const banner = 'https://novex.us.com/assets/novex-reward-banner.jpg';
 const nodesPage = 'https://novex.us.com/screens/23.html';
 const escapeHtml = value => String(value).replace(/[&<>"']/g, char =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
