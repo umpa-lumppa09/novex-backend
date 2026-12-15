@@ -932,6 +932,24 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
   return () => clearInterval(timer);
 }
 
+const withdrawRewardsPage = 'https://novex.us.com/screens/03.html';
+
+function renderRewardCampaignEmail(lines) {
+  const block = rewardEmailTemplate.match(
+    /<table role="presentation"[^>]*bgcolor="#eef7f4"[^>]*>[\s\S]*?<\/table>/
+  )[0];
+  const cards = lines.map(([label,value,action,url]) => block
+    .replace('Доступно к выводу',escapeHtml(label))
+    .replace(/{{WITHDRAWABLE_USDT}} USDT<span[^>]*>{{RUB_ESTIMATE}}<\/span>/,escapeHtml(value))
+    .replace(nodesPage,url)
+    .replace('Забрать награду',escapeHtml(action))
+  );
+  return rewardEmailTemplate
+    .replace('Ваша нода <strong>{{NODE_NAME}}</strong> завершила фарминг. Награду можно забрать в личном кабинете NOVEX.',
+      'Проверьте награды завершённых нод в личном кабинете NOVEX.')
+    .replace(block,cards.join('<div style="height:16px;line-height:16px" aria-hidden="true">&nbsp;</div>'));
+}
+
 const rewardCampaignId = 'novex-completed-rewards-v1';
 
 async function runRewardCampaign(db, availableUsdt, quoteRub, mode) {
@@ -1045,19 +1063,17 @@ async function runRewardCampaign(db, availableUsdt, quoteRub, mode) {
     const current = amounts(owner,at);
     if (!current) continue;
     const lines = [];
-    if (current.unclaimed > 0n) lines.push(['К получению за ноды',display(current.unclaimed)]);
-    if (current.balance > 0n) lines.push(['Награды нод к выводу',display(current.balance)]);
-    const [label,value] = lines[0];
-    const html = rewardEmailTemplate
-      .replace('Ваша нода <strong>{{NODE_NAME}}</strong> завершила фарминг. Награду можно забрать в личном кабинете NOVEX.',
-        'Проверьте награды завершённых нод в личном кабинете NOVEX.')
-      .replace('Доступно к выводу',label)
-      .replace(/{{WITHDRAWABLE_USDT}} USDT<span[^>]*>{{RUB_ESTIMATE}}<\/span>/,
-        escapeHtml(value) + (lines[1] ? '<br><span style="font-size:0.72em">' + escapeHtml(lines[1].join(' — ')) + '</span>' : ''));
+    if (current.unclaimed > 0n) {
+      lines.push(['К получению за ноды',display(current.unclaimed),'Забрать награду',nodesPage]);
+    }
+    if (current.balance > 0n) {
+      lines.push(['Награды нод к выводу',display(current.balance),'Вывести награды',withdrawRewardsPage]);
+    }
+    const html = renderRewardCampaignEmail(lines);
     const message = {
       from:process.env.REWARD_EMAIL_FROM.trim(), to:[current.email],
       subject:'Награды завершённых нод — NOVEX', html,
-      text:lines.map(line => line.join(' — ')).join('\n') + '\nЗабрать награду: ' + nodesPage
+      text:lines.map(([label,value,action,url]) => label + ' — ' + value + '\n' + action + ': ' + url).join('\n\n')
     };
     if (process.env.REWARD_EMAIL_REPLY_TO?.trim()) message.reply_to = process.env.REWARD_EMAIL_REPLY_TO.trim();
     const snapshot = {email:current.email,unclaimed:String(current.unclaimed),balance:String(current.balance)};
