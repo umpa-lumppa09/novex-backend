@@ -178,6 +178,44 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
     const title = sharedIp && reasons.length===1 ? 'Совпадение IP · требуется проверка' : 'Возможно абузер · требуется проверка';
     return title+'\n'+reasons.map(reason=>'• '+reason).join('\n');
   }
+  const relatedSignals = db.prepare(`
+    SELECT other.owner,own.kind AS kind,MAX(other.last_seen) AS observed
+    FROM risk_observations own JOIN risk_observations other USING(kind,value)
+    WHERE own.owner=? AND other.owner<>own.owner
+    GROUP BY other.owner,own.kind
+    UNION ALL
+    SELECT other.owner,CASE own.method WHEN 'sbp' THEN 'payout-sbp' ELSE 'payout-bep20' END,
+      MAX(other.created_at)
+    FROM withdrawals own JOIN withdrawals other USING(method,recipient)
+    WHERE own.owner=? AND other.owner<>own.owner
+    GROUP BY other.owner,own.method
+  `);
+  const signalLabels = {
+    device:'тот же браузер NOVEX',
+    ip:'совпадение IP',
+    'network-browser':'совпадение IP и параметров браузера',
+    'browser-profile':'совпадение профиля браузера',
+    'payout-sbp':'совпадение номера СБП',
+    'payout-bep20':'совпадение адреса вывода BEP-20'
+  };
+  function relatedAccounts(owner) {
+    const signals = relatedSignals.all(owner,owner);
+    const counts = new Map();
+    for (const {kind} of signals) counts.set(kind,(counts.get(kind) ?? 0)+1);
+    const accounts = new Map();
+    for (const {owner:related,kind,observed} of signals) {
+      if (!Object.hasOwn(signalLabels,kind)) continue;
+      if (['network-browser','browser-profile'].includes(kind) && counts.get(kind)<2) continue;
+      const match = accounts.get(related) ?? {owner:related,labels:new Set(),observed:0};
+      match.labels.add(signalLabels[kind]);
+      match.observed = Math.max(match.observed,observed ?? 0);
+      accounts.set(related,match);
+    }
+    const rank = match => [...match.labels].some(label=>label===signalLabels.device ||
+      label===signalLabels['payout-sbp'] || label===signalLabels['payout-bep20']);
+    return [...accounts.values()].sort((a,b)=>Number(rank(b))-Number(rank(a)) ||
+      b.labels.size-a.labels.size || b.observed-a.observed || a.owner.localeCompare(b.owner));
+  }
   const nickname = owner => db.prepare('SELECT nickname FROM profile_nicknames WHERE owner=?').get(owner)?.nickname;
   const accountFor = {
     get(owner) {
@@ -404,12 +442,13 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
     }] : []),...paidNodes.list(owner)];
   }
   const usersPageSize = 5;
-  const basicOwnerCount = db.prepare('SELECT COUNT(*) AS count FROM basic_nodes');
+  const basicActivationCutoff = Date.parse('2026-12-10T00:00:00+01:00');
+  const basicOwnerCount = db.prepare('SELECT COUNT(*) AS count FROM basic_nodes WHERE activated_at>=?');
   const basicOwners = db.prepare(`
-    SELECT rowid AS id,owner FROM basic_nodes
+    SELECT rowid AS id,owner FROM basic_nodes WHERE activated_at>=?
     ORDER BY activated_at DESC,owner LIMIT ? OFFSET ?
   `);
-  const basicOwner = db.prepare('SELECT owner FROM basic_nodes WHERE rowid=?');
+  const basicOwner = db.prepare('SELECT owner FROM basic_nodes WHERE rowid=? AND activated_at>=?');
   function pageNumber(value, pages) {
     return Math.max(1,Math.min(pages,Number(value) || 1));
   }
@@ -426,10 +465,10 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
   }
   const mainMenu = () => Object.entries(commands).map(([key,label])=>[button(label,'cmd:'+key)]);
   function showUsers(chat,message,requestedPage) {
-    const {count} = basicOwnerCount.get();
+    const {count} = basicOwnerCount.get(basicActivationCutoff);
     const pages = Math.max(1,Math.ceil(count/usersPageSize));
     const page = pageNumber(requestedPage,pages);
-    const keys = basicOwners.all(usersPageSize,(page-1)*usersPageSize).map(({id,owner})=>{
+    const keys = basicOwners.all(basicActivationCutoff,usersPageSize,(page-1)*usersPageSize).map(({id,owner})=>{
       const account = accountFor.get(owner);
       const label = nickname(owner) || fallbackNickname(account) ||
         (account ? 'VK ID '+account.vk_id : 'Гость '+owner.slice(0,12));
@@ -437,8 +476,8 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
     });
     if (count) keys.push(pageButtons(page,pages,index=>'users:'+index));
     keys.push([button('‹ Меню NOVEX','users-menu')]);
-    return editUsersMessage(chat,message,count ? '<b>👤 Пользователи</b>\nЗапустили Basic: '+count :
-      '<b>👤 Пользователи</b>\nНоду Basic пока никто не запускал.',keys);
+    return editUsersMessage(chat,message,count ? '<b>👤 Пользователи</b>\nЗапустили Basic с 10 декабря: '+count :
+      '<b>👤 Пользователи</b>\nС 10 декабря никто не запускал ноду Basic.',keys);
   }
   function nodeReport(node) {
     const launchedAt = node.activatedAt ?? node.startAt;
@@ -455,7 +494,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
     ].join('\n');
   }
   function showUser(chat,message,id,listPage,requestedPage) {
-    const row = basicOwner.get(id);
+    const row = basicOwner.get(id,basicActivationCutoff);
     if (!row) return showUsers(chat,message,listPage);
     const {owner} = row;
     const list = nodes(owner).filter(node=>node.status!=='pending');
@@ -468,7 +507,33 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
       list.slice(offset,offset+usersPageSize).map(nodeReport).join('\n\n');
     const keys = [];
     if (pages>1) keys.push(pageButtons(page,pages,index=>'user:'+id+':'+listPage+':'+index));
+    const warning = risk(owner);
+    if (warning) keys.push([button('⚠️ Возможный абуз','user-risk:'+id+':'+listPage+':1')]);
     keys.push([button('‹ Пользователи','users:'+listPage)]);
+    return editUsersMessage(chat,message,text+(warning ? '\n\n<b>⚠️ Проверка аккаунта</b>\n'+escapeHtml(warning) : ''),keys);
+  }
+  function showUserRisk(chat,message,id,listPage,requestedPage) {
+    const row = basicOwner.get(id,basicActivationCutoff);
+    if (!row) return showUsers(chat,message,listPage);
+    const {owner} = row;
+    const warning = risk(owner);
+    const related = warning ? relatedAccounts(owner) : [];
+    const pages = Math.max(1,Math.ceil(related.length/usersPageSize));
+    const page = pageNumber(requestedPage,pages);
+    const offset = (page-1)*usersPageSize;
+    const entries = related.slice(offset,offset+usersPageSize).map(match=>[
+      userLabel(match.owner),
+      accountFor.get(match.owner) && 'ID NOVEX: <code>'+escapeHtml(match.owner)+'</code>',
+      'Совпадения: '+escapeHtml([...match.labels].join(', ')),
+      match.observed>0 && 'Последнее наблюдение по связанному ID: '+dateLabel(match.observed)
+    ].filter(Boolean).join('\n'));
+    const keys = [];
+    if (pages>1) keys.push(pageButtons(page,pages,index=>'user-risk:'+id+':'+listPage+':'+index));
+    keys.push([button('‹ Карточка','user:'+id+':'+listPage+':1'),button('‹ Пользователи','users:'+listPage)]);
+    const text = ['<b>⚠️ Проверка аккаунта</b>\n'+userLabel(owner),
+      warning ? escapeHtml(warning) : 'Совпадений для проверки сейчас нет.',
+      related.length && '<b>Возможные связи ('+related.length+')</b>\n'+entries.join('\n\n')
+    ].filter(Boolean).join('\n\n');
     return editUsersMessage(chat,message,text,keys);
   }
   // Store opaque short tokens for callback payloads (Telegram limits these to 64 bytes).
@@ -590,9 +655,10 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
           if (action==='users' && /^\d{1,12}$/.test(id ?? '')) {
             return await showUsers(chat,message.message_id,id);
           }
-          if (action==='user' && /^\d{1,15}$/.test(id ?? '') &&
+          if (['user','user-risk'].includes(action) && /^\d{1,15}$/.test(id ?? '') &&
               /^\d{1,12}$/.test(listPage ?? '') && /^\d{1,12}$/.test(detailPage ?? '')) {
-            return await showUser(chat,message.message_id,Number(id),listPage,detailPage);
+            const showCard = action==='user-risk' ? showUserRisk : showUser;
+            return await showCard(chat,message.message_id,Number(id),listPage,detailPage);
           }
           if (action==='users-menu') return await editUsersMessage(chat,message.message_id,'<b>Меню NOVEX</b>',mainMenu());
           if (action==='users-page') return;
