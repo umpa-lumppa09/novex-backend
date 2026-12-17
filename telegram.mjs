@@ -16,7 +16,7 @@ const escapeHtml = value => String(value).replaceAll('&','&amp;').replaceAll('<'
 const dateLabel = time => dateFormat.format(time);
 
 
-export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,token,chats}) {
+export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,issueCardCode,token,chats}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS telegram_events (
       id TEXT PRIMARY KEY, room INTEGER NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL,
@@ -302,6 +302,13 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
   const withdraw = id => db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id);
   const withdrawalStatus = {processing:'⏳ В обработке',paid:'✅ Выполнена',rejected:'❌ Отклонена'};
   function withdrawalKeys(row) {
+    if (row.method==='card' && row.status==='processing') {
+      return [
+        [{text:'Посмотреть номер карты',url:'https://novex.us.com/withdrawal-card.html?id='+encodeURIComponent(row.id)}],
+        [button('Получить одноразовый код','wc:'+row.id)],
+        [button('Выполнить','wp:'+row.id),button('Отклонить','wr:'+row.id)]
+      ];
+    }
     if (row.status==='processing') return [[button('Выполнить','wp:'+row.id),button('Отклонить','wr:'+row.id)]];
     return [[button(withdrawalStatus[row.status],'wd:'+row.id)]];
   }
@@ -649,6 +656,16 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
     }
     try {
       if (callback) {
+        if (callback.data?.startsWith('wc:')) {
+          const id = callback.data.slice(3);
+          const event = db.prepare('SELECT room FROM telegram_events WHERE id=?').get('withdrawal:'+id);
+          const row = event && chat===chats[event.room-1] ? withdraw(id) : null;
+          const text = row?.method==='card' && row.status==='processing'
+            ? 'Код: '+issueCardCode(id)+' · действует 2 минуты'
+            : 'Заявка на карту уже закрыта или недоступна.';
+          await api('answerCallbackQuery',{callback_query_id:callback.id,text,show_alert:true,cache_time:0});
+          return;
+        }
         await api('answerCallbackQuery',{callback_query_id:callback.id});
         const [action,id,listPage,detailPage] = (callback.data ?? '').split(':');
         if (chat===chats[1]) {

@@ -1,5 +1,6 @@
 import {makePaidNodes,nodePlan} from './paid-nodes.mjs';
 import {makeTelegram} from './telegram.mjs';
+import {makeCardOtp} from './card-otp.mjs';
 import {isIP} from 'node:net';
 import { createServer } from 'node:http';
 import { createHash, createHmac, timingSafeEqual, randomBytes, randomUUID } from 'node:crypto';
@@ -376,7 +377,9 @@ async function start(campaignMode) {
       '\nЭта подпись не переводит средства.\nКод: ' + challenge;
   }
 
+  const cardOtp = db ? makeCardOtp(db,withdrawals) : null;
   if (db) telegram = makeTelegram(db,{
+    issueCardCode:id=>cardOtp.issue(id),
     withdrawals,paidNodes,assets,availableUsdt:owner=>available(owner,'USDT'),token:campaignMode ? undefined : process.env.TELEGRAM_BOT_TOKEN,
     chats:[process.env.TELEGRAM_CHAT_1_ID,process.env.TELEGRAM_CHAT_2_ID,process.env.TELEGRAM_CHAT_3_ID]
   });
@@ -633,6 +636,18 @@ async function start(campaignMode) {
       if (path === '/withdrawals' && request.method === 'POST') {
         if (!authenticatedOwner) return send(401,{error:'Войдите в аккаунт, чтобы вывести средства.'});
         return send(201,await withdrawals.create(owner,await readBody(request),grossAmount,clientIp));
+      }
+      if (path === '/withdrawal-card/reveal' && request.method === 'POST') {
+        response.setHeader('Cache-Control','no-store');
+        if (request.headers.origin !== 'https://novex.us.com') return send(403,{error:'Откройте страницу NOVEX.'});
+        const {id,code} = await readBody(request);
+        if (!cardOtp || typeof id !== 'string' || !idPattern.test(id) ||
+            typeof code !== 'string' || !/^\d{8}$/.test(code)) {
+          return send(400,{error:'Проверьте номер заявки и код.'});
+        }
+        const recipient = cardOtp.redeem(id,code);
+        if (!recipient) return send(403,{error:'Код неверный, использован или истёк. Запросите новый код в Telegram.'});
+        return send(200,{recipient});
       }
       if (path.startsWith('/withdrawal-operator/')) {
         if (!owner || !operatorSecret || !operatorAddress) return send(403,{error:'Доступ закрыт.'});
