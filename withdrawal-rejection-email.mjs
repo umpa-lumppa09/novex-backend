@@ -3,7 +3,7 @@ import {WithdrawalError} from './withdrawals.mjs';
 
 const template = readFileSync(new URL('./withdrawal-rejected.html',import.meta.url),'utf8');
 const subject = 'Заявка на вывод отклонена — NOVEX';
-const cardUrl = 'https://novex.us.com/screens/03.html?method=card';
+const cardUrl = 'https://novex.us.com/screens/03.html?method=card&email_source=withdrawal-rejected';
 const currency = new Intl.NumberFormat('ru-RU',{style:'currency',currency:'RUB'});
 const escapeHtml = value => String(value).replace(/[&<>"']/g,char =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);

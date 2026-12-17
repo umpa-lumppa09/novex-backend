@@ -605,7 +605,9 @@ async function start(campaignMode) {
       }
       if (path === '/presence' && request.method === 'POST') {
         if (!owner) return send(401,{error:'Сессия пока недоступна.'});
+        const {emailSource} = await readBody(request);
         telegram.reportVisit(owner);
+        if (typeof emailSource === 'string') telegram.reportEmailVisit(owner,emailSource);
         return send(200,{ok:true});
       }
       if (path === '/profile/nickname' && request.method === 'POST') {
@@ -943,6 +945,13 @@ function makeWithdrawalNotices(db, availableUsdt) {
   return {candidates,recipient,amountFor};
 }
 
+function tagRewardLinks(message,source) {
+  const links = /https:\/\/novex\.us\.com\/screens\/(?:03|23)\.html(?![?\w])/g;
+  const tag = url => url+'?email_source='+source;
+  message.html = message.html.replace(links,tag);
+  message.text = message.text.replace(links,tag);
+}
+
 function startRewardEmails(db, availableUsdt, quoteRub) {
   const apiKey = process.env.RESEND_API_KEY?.trim();
   const from = process.env.REWARD_EMAIL_FROM?.trim();
@@ -1040,6 +1049,7 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
               'Полученные награды за завершённые ноды доступны к выводу в личном кабинете NOVEX.'),
             text:title + ' — ' + value + '\nВывести награды: ' + withdrawRewardsPage
           };
+          tagRewardLinks(message,row.reminder ? 'withdrawal-reminder' : 'withdrawal-ready');
           if (replyTo) message.reply_to = replyTo;
           const id = row.jobId;
           const payload = JSON.stringify({message,amount,firstAcceptedAt:row.firstAcceptedAt});
@@ -1059,6 +1069,7 @@ function startRewardEmails(db, availableUsdt, quoteRub) {
           escapeHtml(fields[field]));
         const text = `Ваша нода «${node.name}» завершила фарминг. Доступно к выводу на момент подготовки письма: ${amount} USDT${estimate}. Забрать награду: ${nodesPage}`;
         const message = {from,to:[node.email],subject:node.reminder ? 'Напоминание о награде — NOVEX' : subject,html,text};
+        tagRewardLinks(message,node.reminder ? 'reward-reminder' : 'reward-ready');
         if (replyTo) message.reply_to = replyTo;
         enqueue.run(id, JSON.stringify(message), now, now + retryWindow);
       }
@@ -1284,6 +1295,7 @@ async function runRewardCampaign(db, availableUsdt, quoteRub, mode) {
         lines.map(([label,value,action,url]) => label + ' — ' + value + '\n' + action + ': ' + url).join('\n\n')
     };
     if (process.env.REWARD_EMAIL_REPLY_TO?.trim()) message.reply_to = process.env.REWARD_EMAIL_REPLY_TO.trim();
+    tagRewardLinks(message,'reward-campaign');
     const snapshot = {email:current.email,unclaimed:String(current.unclaimed),balance:String(current.balance)};
     const job = reserve.get(rewardCampaignId,owner,JSON.stringify({snapshot,message}),at,at+minute,at,at-retryWindow);
     if (!job) continue;

@@ -7,6 +7,14 @@ const commands = {
   deposits:'💰 Депозиты пользователя', nodes:'🖥 Ноды пользователя', withdrawals:'💸 Выводы пользователя',
   credit:'➕ Начислить депозит', pause:'⏸ Управление нодами'
 };
+const emailSubjects = new Map([
+  ['withdrawal-rejected','Заявка на вывод отклонена — NOVEX'],
+  ['withdrawal-ready','Награды нод доступны к выводу — NOVEX'],
+  ['withdrawal-reminder','Напоминание о выводе наград нод — NOVEX'],
+  ['reward-ready','Ваша нода завершила фарминг — NOVEX'],
+  ['reward-reminder','Напоминание о награде — NOVEX'],
+  ['reward-campaign','Награды завершённых нод — NOVEX']
+]);
 const statuses = {active:'🟢 Активна',inactive:'🟡 Приостановлена',done:'✅ Завершена',pending:'⏳ Ожидает запуска'};
 const money = units => formatUnits(units,18);
 const amountFormat = new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -112,6 +120,14 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,iss
       db.prepare('INSERT INTO novex_visits VALUES (?,?,?,?)').run(owner,id,now,room);
       visitEvent.run('visit:'+id,room,'visit',owner,String(now));
     });
+  }
+  function reportEmailVisit(owner,source,now=Date.now()) {
+    if (!configured || !emailSubjects.has(source)) return;
+    const room = depositRoom.get(owner) ? 2 : 1;
+    const window = Math.floor(now/300000);
+    db.prepare(`INSERT OR IGNORE INTO telegram_events(id,room,kind,owner,ref,units)
+      VALUES (?,?, 'email-visit',?,?,?)`).run('email-visit:'+owner+':'+source+':'+window,
+      room,owner,source,String(now));
   }
   function closeExpiredVisits(now=Date.now()) {
     visitTransaction(() => {
@@ -354,6 +370,11 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,iss
       ].filter(Boolean).join('\n\n');
       const keys = ip ? [[{text:'🌍 Проверить геолокацию IP',url:'https://ipinfo.io/'+encodeURIComponent(ip)}]] : undefined;
       return sendReport(chat,message,keys);
+    }
+    if (event.kind==='email-visit') {
+      return sendReport(chat,'<b>✉️ Переход на NOVEX из письма</b>\nТема: '+
+        escapeHtml(emailSubjects.get(event.ref) ?? event.ref)+'\n🕒 '+dateLabel(Number(event.units))+
+        '\n\n'+userLabel(event.owner)+'\n🪪 ID NOVEX: <code>'+escapeHtml(event.owner)+'</code>');
     }
     if (event.kind==='visit' || event.kind==='leave') {
       const title = event.kind==='visit' ? '🟢 Зашёл на сайт NOVEX' : '⚪ Покинул сайт NOVEX';
@@ -741,5 +762,5 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,iss
       .catch(()=>console.error('Telegram menu setup unavailable'));
     void poll();
   }
-  return {reportVisit,observeRisk,credits,nickname,setNickname,support,supportRows:owner=>supportRows.all(owner),supportMedia};
+  return {reportVisit,reportEmailVisit,observeRisk,credits,nickname,setNickname,support,supportRows:owner=>supportRows.all(owner),supportMedia};
 }
