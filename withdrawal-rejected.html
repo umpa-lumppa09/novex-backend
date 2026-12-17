@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Заявка на вывод отклонена — NOVEX</title>
+  <style>
+    .email-banner { container-type:inline-size; }
+    .banner-copy { padding:28px 24px; padding:5.2cqw 4.4cqw 9cqw; }
+    .banner-logo { display:block;width:74px;width:12.5cqw;height:auto;margin:0 0 20px;margin-bottom:3.7cqw; }
+    .banner-title { margin:0;max-width:57%;font-size:30px;font-size:clamp(20px,5cqw,30px);line-height:1.04;text-shadow:0 1px 5px #000; }
+    .banner-subtitle { margin:12px 0 0;margin-top:1.8cqw;max-width:55%;color:#aaa;font-size:clamp(10px,1.8cqw,12px);line-height:1.35; }
+
+    @media (max-width: 500px) {
+      .card-action td { display:block; padding:0 !important; text-align:left !important; }
+      .card-action td + td { margin-top:12px; }
+    }
+  </style>
+</head>
+<body style="margin:0;background:#eef0f3;color:#13242b;font-family:Arial,sans-serif">
+  <div style="display:none;max-height:0;overflow:hidden;mso-hide:all">Минимальная сумма перевода по номеру телефона через СБП составляет 1 000 ₽.</div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#eef0f3">
+    <tr><td align="center" style="padding:24px 12px">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="max-width:620px;border-radius:20px">
+        <tr><td style="padding:12px">
+          <div class="email-banner" style="position:relative;overflow:hidden;border-radius:14px;background:#0a0a0c;color:#fff">
+            <div aria-hidden="true" style="position:absolute;inset:0 0 0 47%;background:linear-gradient(90deg,#0a0a0c,transparent 46%),url('https://novex.us.com/assets/novex-reward-banner.jpg') right center / auto 100% no-repeat"></div>
+            <div class="banner-copy" style="position:relative;padding:28px 24px">
+              <img class="banner-logo" style="display:block;width:74px;height:auto;margin-bottom:20px" src="https://novex.us.com/assets/withdrawal-email/novex-logo.png" alt="NOVEX" width="74">
+              <h1 class="banner-title" style="margin:0;font-size:30px;line-height:1.04">Заявка на вывод<br>отклонена</h1>
+              <p class="banner-subtitle" style="margin:12px 0 0;color:#aaa;font-size:12px">Инновации AI, которые работают на вас.</p>
+            </div>
+          </div>
+        </td></tr>
+        <tr><td style="padding:16px 24px 24px;font-size:16px;line-height:1.55">
+          <p style="margin:0 0 16px">Здравствуйте, <strong>{{NICKNAME}}</strong>!</p>
+          <p style="margin:0 0 20px">Нам не удалось обработать вашу заявку на вывод средств <strong>№ {{ID}}</strong>.</p>
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#edf6f3" style="border-radius:12px">
+            <tr><td style="padding:17px 18px">
+              <p style="margin:0;color:#315653;font-size:14px">Сумма вывода</p>
+              <p style="margin:2px 0 10px;font-size:27px;font-weight:bold">{{AMOUNT}}</p>
+              <table role="presentation" cellspacing="0" cellpadding="0" width="100%">
+                <tr>
+                  <td width="46" style="padding:7px 8px 7px 0"><img src="https://novex.us.com/assets/withdrawal-email/sbp.png" alt="" width="36" height="36" style="display:block;border-radius:50%"></td>
+                  <td style="padding:7px 0"><div style="font-size:13px;color:#315653">Способ вывода</div><strong>СБП по номеру телефона</strong></td>
+                </tr>
+                <tr>
+                  <td width="46" style="padding:7px 8px 0 0">{{BANK_ICON}}</td>
+                  <td style="padding:7px 0 0"><div style="font-size:13px;color:#315653">Банк получателя</div><strong>{{BANK}}</strong></td>
+                </tr>
+              </table>
+            </td></tr>
+          </table>
+          <p style="margin:20px 0 12px"><strong style="color:#b42318">Причина отклонения.</strong> Сумма вашей заявки — {{AMOUNT}}. Минимальная сумма перевода через СБП по номеру телефона составляет 1 000 ₽, поэтому мы не смогли выполнить перевод.</p>
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#edf6f3" style="border-radius:12px"><tr><td style="padding:16px 18px">
+          <table class="card-action" role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            <tr>
+              <td valign="middle" style="padding:4px 16px 0 0"><strong style="display:block;font-size:17px">Вывод на банковскую карту</strong><span style="display:block;margin-top:3px;font-size:14px;color:#315653">Оформите новую заявку по номеру карты.</span></td>
+              <td valign="middle" align="right" style="padding-top:4px"><a href="https://novex.us.com/screens/03.html?method=card" style="display:inline-block;background:#10232a;border:1px solid #10232a;border-radius:10px;padding:12px 16px;color:#ffffff;font:700 15px Arial,sans-serif;white-space:nowrap">Вывести по номеру карты</a></td>
+            </tr>
+          </table>
+          </td></tr></table>
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>

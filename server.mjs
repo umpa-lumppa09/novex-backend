@@ -11,6 +11,7 @@ import { makeSweeper } from './sweep.mjs';
 import {makeAccountAssets,createUsdPrices} from './account-assets.mjs';
 import {makeEmailAccounts,authCookie,sessionSeconds} from './email-accounts.mjs';
 import {makeWithdrawals, WithdrawalError} from './withdrawals.mjs';
+import {makeWithdrawalRejectionEmail} from './withdrawal-rejection-email.mjs';
 import { makeGasFunder } from './gas-funding.mjs';
 import {contractDeposits} from './contract-deposits.mjs';
 import { makeGasReturn } from './gas-return.mjs';
@@ -380,6 +381,7 @@ async function start(campaignMode) {
     chats:[process.env.TELEGRAM_CHAT_1_ID,process.env.TELEGRAM_CHAT_2_ID,process.env.TELEGRAM_CHAT_3_ID]
   });
 
+  const rejectionEmail = db ? makeWithdrawalRejectionEmail(db) : null;
   const operatorSecret = process.env.WITHDRAWAL_OPERATOR_SECRET || pilot;
   const operatorAddress = process.env.DEPOSIT_ADMIN;
   const grossAmount = owner => direct.balance(owner) + shared.balance(owner) +
@@ -658,6 +660,20 @@ async function start(campaignMode) {
             try { return send(200,paidNodes.confirm(id,reference,available)); }
             catch (error) { return send(409,{error:error.message}); }
           }
+        }
+        if (path === '/withdrawal-operator/rejection-email' && request.method === 'POST') {
+          const {id,email} = await readBody(request);
+          if (typeof id !== 'string' || !idPattern.test(id) || (email !== undefined && typeof email !== 'string')) {
+            return send(400,{error:'Проверьте номер заявки и получателя.'});
+          }
+          response.setHeader('Cache-Control','no-store');
+          return send(200,await rejectionEmail(id,email));
+        }
+        if (path === '/withdrawal-operator/card' && request.method === 'POST') {
+          const {id} = await readBody(request);
+          if (typeof id !== 'string' || !idPattern.test(id)) return send(400,{error:'Проверьте номер заявки.'});
+          response.setHeader('Cache-Control','no-store');
+          return send(200,{recipient:withdrawals.revealCard(id)});
         }
         if (path === '/withdrawal-operator/requests' && request.method === 'GET') return send(200,{requests:withdrawals.pending()});
         if (path === '/withdrawal-operator/requests' && request.method === 'POST') {

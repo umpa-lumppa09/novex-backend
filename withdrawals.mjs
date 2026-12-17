@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {createCipheriv,createDecipheriv,createHmac,randomBytes,randomUUID} from 'node:crypto';
 import {formatUnits, getAddress, parseUnits, ZeroAddress} from 'ethers';
 
 const tokenScale = 10n ** 18n;
@@ -53,6 +53,33 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
   if (!db.prepare('PRAGMA table_info(withdrawals)').all().some(column => column.name === 'client_ip')) {
     db.exec('ALTER TABLE withdrawals ADD COLUMN client_ip TEXT');
   }
+  db.exec(`CREATE TABLE IF NOT EXISTS withdrawal_cards (
+    id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, encrypted TEXT,
+    FOREIGN KEY(id) REFERENCES withdrawals(id)
+  )`);
+  const keyText = process.env.WITHDRAWAL_CARD_KEY?.trim() ?? '';
+  const key = /^[0-9a-f]{64}$/i.test(keyText) ? Buffer.from(keyText,'hex') : null;
+  const cardDetails = db.prepare('SELECT * FROM withdrawal_cards WHERE id=?');
+  function encryptCard(number,id) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm',key,iv);
+    cipher.setAAD(Buffer.from(id));
+    const data = Buffer.concat([cipher.update(number,'utf8'),cipher.final()]);
+    return Buffer.concat([iv,cipher.getAuthTag(),data]).toString('base64');
+  }
+  function revealCard(id) {
+    const row = byId.get(id);
+    const card = cardDetails.get(id);
+    if (row?.method !== 'card' || row.status !== 'processing' || !card?.encrypted) {
+      throw new WithdrawalError('Реквизиты заявки недоступны.',404);
+    }
+    if (!key) throw new WithdrawalError('Ключ обработки заявок недоступен.',503);
+    const data = Buffer.from(card.encrypted,'base64');
+    const cipher = createDecipheriv('aes-256-gcm',key,data.subarray(0,12));
+    cipher.setAAD(Buffer.from(id));
+    cipher.setAuthTag(data.subarray(12,28));
+    return Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8');
+  }
   const byRequest = db.prepare('SELECT * FROM withdrawals WHERE owner=? AND request_id=?');
   const byId = db.prepare('SELECT * FROM withdrawals WHERE id=?');
 
@@ -75,6 +102,8 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
     let units;
     let payout;
     let recipient;
+    let cardNumber;
+    let fingerprint;
     let bank = null;
     let rate = null;
     if (input.method === 'bep20') {
@@ -83,12 +112,24 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
       try { recipient = getAddress(input.recipient); }
       catch { throw new WithdrawalError('Проверьте адрес BNB Smart Chain.'); }
       if (recipient === ZeroAddress) throw new WithdrawalError('Проверьте адрес BNB Smart Chain.');
-    } else if (input.method === 'sbp') {
+    } else if (input.method === 'sbp' || input.method === 'card') {
       const kopecks = parseAmount(input.amount,2);
       payout = formatUnits(kopecks,2);
-      const phone = typeof input.recipient === 'string' ? input.recipient.replace(/[\s()-]/g,'') : '';
-      if (!/^(\+7|8)[0-9]{10}$/.test(phone)) throw new WithdrawalError('Проверьте номер телефона.');
-      recipient = '+7' + phone.slice(-10);
+      if (input.method === 'card') {
+        if (!key) throw new WithdrawalError('Вывод на карту пока недоступен.',503);
+        cardNumber = typeof input.recipient === 'string' ? input.recipient.replace(/[ -]/g,'') : '';
+        if (!/^[1-9][0-9]{12,18}$/.test(cardNumber) ||
+            [...cardNumber].reverse().reduce((sum,digit,index) => {
+              const value = Number(digit)*(index%2 ? 2 : 1);
+              return sum+(value>9 ? value-9 : value);
+            },0)%10 !== 0) throw new WithdrawalError('Проверьте номер карты.');
+        recipient = '•••• '+cardNumber.slice(-4);
+        fingerprint = createHmac('sha256',key).update('withdrawal-card:'+cardNumber).digest('hex');
+      } else {
+        const phone = typeof input.recipient === 'string' ? input.recipient.replace(/[\s()-]/g,'') : '';
+        if (!/^(\+7|8)[0-9]{10}$/.test(phone)) throw new WithdrawalError('Проверьте номер телефона.');
+        recipient = '+7' + phone.slice(-10);
+      }
       bank = typeof input.bank === 'string' ? input.bank.trim() : '';
       if (bank.length < 2 || bank.length > 80 || /[\x00-\x1f\x7f]/.test(bank)) {
         throw new WithdrawalError('Укажите банк получателя.');
@@ -97,7 +138,8 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
       throw new WithdrawalError('Выберите способ вывода.');
     }
     function priorResult(row) {
-      if (row.method !== input.method || row.payout !== payout || row.recipient !== recipient || row.bank !== bank) {
+      if (row.method !== input.method || row.payout !== payout || row.recipient !== recipient || row.bank !== bank ||
+          (cardNumber && cardDetails.get(row.id)?.fingerprint !== fingerprint)) {
         throw new WithdrawalError('Этот номер уже использован для другой заявки.',409);
       }
       return publicRow(row);
@@ -105,7 +147,7 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
     const prior = byRequest.get(owner,input.requestId);
     if (prior) return priorResult(prior);
 
-    if (input.method === 'sbp') {
+    if (input.method === 'sbp' || input.method === 'card') {
       let current;
       try { current = await quote(); }
       catch { throw new WithdrawalError('Курс USDT/RUB временно недоступен.',503); }
@@ -128,6 +170,8 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
       const id = randomUUID();
       db.prepare(`INSERT INTO withdrawals (id,owner,request_id,method,units,payout,recipient,bank,rate,created_at,client_ip)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id,owner,input.requestId,input.method,String(units),payout,recipient,bank,rate,Date.now(),clientIp);
+      if (cardNumber) db.prepare('INSERT INTO withdrawal_cards VALUES (?,?,?)')
+        .run(id,fingerprint,encryptCard(cardNumber,id));
       const result = publicRow(byId.get(id));
       db.exec('COMMIT');
       return result;
@@ -161,6 +205,7 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
       const result = db.prepare("UPDATE withdrawals SET status=?,reference=? WHERE id=? AND status='processing'")
         .run(status,status === 'paid' ? reference : null,id);
       if (!result.changes) throw new WithdrawalError('Заявка уже обработана.',409);
+      db.prepare('UPDATE withdrawal_cards SET encrypted=NULL WHERE id=?').run(id);
       db.exec('COMMIT');
       return publicRow(byId.get(id));
     } catch (error) {
@@ -169,5 +214,5 @@ export function makeWithdrawals(db, quote = createRubQuote()) {
     }
   }
 
-  return {create,spent,history,quote,pending,resolve};
+  return {create,spent,history,quote,pending,resolve,revealCard};
 }

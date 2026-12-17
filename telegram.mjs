@@ -154,14 +154,14 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
     JOIN risk_observations other USING(kind,value)
     JOIN basic_nodes rewarded ON rewarded.owner=other.owner AND rewarded.claimed_at IS NOT NULL
     JOIN withdrawals payout ON payout.owner=other.owner
-    JOIN withdrawals current ON current.owner=own.owner AND current.method=payout.method AND current.recipient=payout.recipient
+    JOIN withdrawals current ON current.owner=own.owner AND current.method<>'card' AND current.method=payout.method AND current.recipient=payout.recipient
     WHERE own.owner=? AND own.kind='device' AND other.owner<>own.owner LIMIT 1`);
   const rewardedBrowsers = db.prepare(`SELECT COUNT(DISTINCT other.owner) AS count FROM risk_observations own
     JOIN risk_observations other USING(kind,value)
     JOIN basic_nodes rewarded ON rewarded.owner=other.owner AND rewarded.claimed_at IS NOT NULL
     WHERE own.owner=? AND own.kind='device' AND other.owner<>own.owner`);
   const samePayout = db.prepare(`SELECT DISTINCT own.method FROM withdrawals own JOIN withdrawals other
-    USING(method,recipient) WHERE own.owner=? AND other.owner<>own.owner`);
+    USING(method,recipient) WHERE own.owner=? AND own.method<>'card' AND other.owner<>own.owner`);
   function risk(owner) {
     const reasons = samePayout.all(owner).map(({method})=>method==='sbp' ?
       'номер СБП встречается у другого пользователя' : 'адрес вывода BEP-20 встречается у другого пользователя');
@@ -187,7 +187,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
     SELECT other.owner,CASE own.method WHEN 'sbp' THEN 'payout-sbp' ELSE 'payout-bep20' END,
       MAX(other.created_at)
     FROM withdrawals own JOIN withdrawals other USING(method,recipient)
-    WHERE own.owner=? AND other.owner<>own.owner
+    WHERE own.owner=? AND own.method<>'card' AND other.owner<>own.owner
     GROUP BY other.owner,own.method
   `);
   const signalLabels = {
@@ -315,6 +315,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
       identity(row.owner),`IP: ${row.client_ip || 'недоступен'}`,
       '',
       'Реквизиты',
+      row.method==='card' ? `Карта · ${row.payout} ₽\nКарта: ${row.recipient}\nБанк: ${row.bank}` :
       row.method==='sbp' ? `СБП · ${row.payout} ₽\nТелефон: ${row.recipient}\nБанк: ${row.bank}` : `USDT BEP-20\n${row.recipient}`,
       '',
       `Номер заявки: ${row.id}`,
@@ -619,7 +620,7 @@ export function makeTelegram(db, {withdrawals,paidNodes,assets,availableUsdt,tok
       withdrawals:()=>db.prepare('SELECT * FROM withdrawals WHERE owner=? ORDER BY created_at DESC').all(owner)
         .map(row=>[
           withdrawalStatus[row.status]+' · <b>'+reportAmount(row.units)+'</b>',
-          '🕒 '+dateLabel(row.created_at)+' · '+(row.method==='sbp' ? 'СБП' : 'BEP-20'),
+          '🕒 '+dateLabel(row.created_at)+' · '+(row.method==='card' ? 'Карта' : row.method==='sbp' ? 'СБП' : 'BEP-20'),
           '№ <code>'+escapeHtml(row.id)+'</code>'
         ].join('\n'))
     }[context.action]();
